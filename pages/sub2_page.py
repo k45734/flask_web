@@ -1216,7 +1216,7 @@ def weather_ok():
 				scheduler.add_job(weather_start, trigger=CronTrigger.from_crontab(start_time), id=startname, args=[location,telgm,telgm_alim,telgm_token,telgm_botid, start_time2, end_time],max_instances=1,replace_existing=True)
 				test = scheduler.get_job(startname).id
 			else:
-				thread = threading.Thread(target=weather_start, args=[telgm,telgm_alim,telgm_token,telgm_botid, start_time2, end_time])
+				thread = threading.Thread(target=weather_start, args=[location,telgm,telgm_alim,telgm_token,telgm_botid, start_time2, end_time])
 				thread.daemon = True # 메인 프로그램 종료 시 함께 종료되도록 설정
 				thread.start()
 				#weather_start(location,telgm,telgm_alim,telgm_token,telgm_botid, start_time2, end_time)
