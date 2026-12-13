@@ -63,7 +63,7 @@ def get_active_base_url():
 
 
 def resolve_image_url(img_url: str, base_url: str | None = None) -> str:
-    """상대경로('/...') 이미지 주소를 최신 base_url과 결합해 완전한 URL로 변환합니다."""
+    """전체 URL은 그대로 사용하고, 상대경로('/...')일 때만 기준 도메인을 결합합니다."""
     u = str(img_url or "").strip()
     if not u:
         return ""
@@ -85,6 +85,13 @@ def get_list_db():
         "SERIES_KEY TEXT PRIMARY KEY, TITLE TEXT NOT NULL, AUTHOR TEXT, SYNOPSIS TEXT, "
         "THUMB_URL TEXT, CANONICAL_URL TEXT, TOTAL_EPISODES_RAW TEXT, TOTAL_COUNT INTEGER, "
         "IS_ADULT INTEGER DEFAULT 0, UPDATED_AT TEXT)"
+    )
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS EPISODES ("
+        "EP_TYPE TEXT NOT NULL, SERIES_KEY TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
+        "SITE TEXT DEFAULT 'WEB', EP_URL TEXT, IMAGES_JSON TEXT, IMG_COUNT INTEGER DEFAULT 0, "
+        "COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
+        "PRIMARY KEY (EP_TYPE, SERIES_KEY, SUBTITLE))"
     )
     con.execute(
         "CREATE TABLE IF NOT EXISTS EPISODE_PARTS ("
@@ -128,6 +135,89 @@ def set_config(key, value):
     with get_status_db() as con:
         con.execute("INSERT OR REPLACE INTO CONFIG (KEY, VALUE) VALUES (?, ?)", (key, str(value)))
         con.commit()
+
+
+def _sync_flat_rows(con, ep_type: str, title: str, subtitle: str, images: list[dict]):
+    """기존 down() / 화면 쿼리 호환을 위해 TOON / TOON_NORMAL 행도 함께 동기화합니다."""
+    target_table = "TOON" if ep_type == "adult" else "TOON_NORMAL"
+    total_img_count = len(images)
+    con.execute(f"DELETE FROM {target_table} WHERE TITLE=? AND SUBTITLE=?", (title, subtitle))
+    for idx, item in enumerate(images, start=1):
+        raw_num = str(item.get("num", idx)).strip()
+        m_num = re.search(r"(\d+)", raw_num)
+        img_num = int(m_num.group(1)) if m_num else idx
+        src = str(item.get("src") or "").strip()
+        if not src:
+            continue
+        con.execute(
+            f"""
+            INSERT INTO {target_table}
+            (TITLE, SUBTITLE, WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            (title, subtitle, src, img_num, total_img_count),
+        )
+
+
+def _upsert_episode_record(
+    con,
+    ep_type: str,
+    series_key: str,
+    title: str,
+    subtitle: str,
+    images: list[dict],
+    ep_url: str | None = None,
+    site: str = "WEB",
+    now_str: str | None = None,
+):
+    """DATA_Z 기준 회차(EPISODES)를 저장하고 평탄화 테이블도 동기화합니다."""
+    ts = now_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    normalized_imgs = []
+    seen_nums = set()
+
+    for idx, item in enumerate(images, start=1):
+        if isinstance(item, dict):
+            src = str(item.get("src") or "").strip()
+            raw_num = str(item.get("num") if item.get("num") is not None else idx).strip()
+        else:
+            src = str(item or "").strip()
+            raw_num = str(idx)
+        if not src:
+            continue
+        m_num = re.search(r"(\d+)", raw_num)
+        num_int = int(m_num.group(1)) if m_num else idx
+        if num_int in seen_nums:
+            continue
+        seen_nums.add(num_int)
+        normalized_imgs.append({
+            "num": f"{num_int:03d}",
+            "src": src,
+        })
+
+    normalized_imgs.sort(key=lambda x: int(re.search(r"(\d+)", str(x["num"])).group(1)))
+    img_count = len(normalized_imgs)
+    images_json = json.dumps(normalized_imgs, ensure_ascii=False)
+
+    con.execute(
+        """
+        INSERT INTO EPISODES (
+            EP_TYPE, SERIES_KEY, TITLE, SUBTITLE, SITE, EP_URL,
+            IMAGES_JSON, IMG_COUNT, COMPLETE, UPDATED_AT
+        )
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
+        ON CONFLICT(EP_TYPE, SERIES_KEY, SUBTITLE) DO UPDATE SET
+            TITLE = EXCLUDED.TITLE,
+            SITE = COALESCE(EXCLUDED.SITE, EPISODES.SITE),
+            EP_URL = COALESCE(EXCLUDED.EP_URL, EPISODES.EP_URL),
+            IMAGES_JSON = EXCLUDED.IMAGES_JSON,
+            IMG_COUNT = EXCLUDED.IMG_COUNT,
+            COMPLETE = 'False',
+            UPDATED_AT = EXCLUDED.UPDATED_AT
+        """,
+        (ep_type, series_key, title, subtitle, site, ep_url, images_json, img_count, ts),
+    )
+    _sync_flat_rows(con, ep_type, title, subtitle, normalized_imgs)
+    return img_count
 
 
 # --- [2. DB 최적화 엔진] ---
@@ -280,13 +370,13 @@ def tel_send_message(dummy=None):
 
 def decode_and_save_to_db(msg_text: str):
     """
-    DATA_Z 페이로드를 해독합니다.
+    DATA_Z 페이로드를 해독해 EPISODES(JSON) 및 SERIES_META에 저장합니다.
     - 신형 dict 포맷: {"type": ..., "series": {...}, "episode": {...}}
-    - 구형 list 포맷: [[type, title, subtitle, img_url, img_num, total_count], ...] 또는 [type, title, subtitle, ...]
-    둘 다 자동 호환하여 DB에 적재합니다.
+    - 구형 list 포맷도 호환 처리합니다.
     """
     try:
         payload = decode_data_z_message(msg_text)
+        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         # -------------------------------------------------------
         # 1) 구형 list 포맷 호환 처리
@@ -296,7 +386,6 @@ def decode_and_save_to_db(msg_text: str):
                 log_and_print("   ⚠️ 빈 리스트 DATA_Z 패키지 스킵", "warning")
                 return False
 
-            # 단일 행 리스트 [type, title, subtitle, ...] 인 경우 2차원 리스트로 정규화
             rows_data = [payload] if not isinstance(payload[0], (list, dict)) else payload
             grouped_rows = {}
 
@@ -329,8 +418,6 @@ def decode_and_save_to_db(msg_text: str):
 
             with get_list_db() as con:
                 for (ep_type, title, subtitle), img_pairs in grouped_rows.items():
-                    target_table = "TOON" if ep_type == "adult" else "TOON_NORMAL"
-                    # 번호가 없는 항목은 순서대로 번호 보정
                     normalized_pairs = []
                     seen_nums = set()
                     for idx_p, (inum, src) in enumerate(img_pairs, start=1):
@@ -338,24 +425,20 @@ def decode_and_save_to_db(msg_text: str):
                         if final_num in seen_nums:
                             continue
                         seen_nums.add(final_num)
-                        normalized_pairs.append((final_num, src))
+                        normalized_pairs.append({"num": f"{final_num:03d}", "src": src})
 
-                    normalized_pairs.sort(key=lambda x: x[0])
-                    total_img_count = len(normalized_pairs)
-
-                    con.execute(f"DELETE FROM {target_table} WHERE TITLE=? AND SUBTITLE=?", (title, subtitle))
-                    for img_num, raw_src in normalized_pairs:
-                        con.execute(
-                            f"""
-                            INSERT INTO {target_table}
-                            (TITLE, SUBTITLE, WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT)
-                            VALUES (?, ?, ?, ?, ?)
-                            """,
-                            (title, subtitle, raw_src, img_num, total_img_count),
-                        )
-                    log_and_print(
-                        f"      ✨ [구형호환/{target_table}] {title} > {subtitle} 저장 완료 ({total_img_count}장)"
+                    normalized_pairs.sort(key=lambda x: int(x["num"]))
+                    series_key = f"/{title}"
+                    img_count = _upsert_episode_record(
+                        con=con,
+                        ep_type=ep_type,
+                        series_key=series_key,
+                        title=title,
+                        subtitle=subtitle,
+                        images=normalized_pairs,
+                        now_str=now_str,
                     )
+                    log_and_print(f"      ✨ [구형호환/{ep_type}] {title} > {subtitle} 저장 완료 ({img_count}장)")
                 con.commit()
             return True
 
@@ -368,7 +451,6 @@ def decode_and_save_to_db(msg_text: str):
 
         ep_type = str(payload.get("type") or "normal").strip().lower()
         is_adult = 1 if ep_type == "adult" else 0
-        target_table = "TOON" if is_adult == 1 else "TOON_NORMAL"
 
         series_info = payload.get("series") or {}
         episode_info = payload.get("episode") or {}
@@ -376,6 +458,7 @@ def decode_and_save_to_db(msg_text: str):
         title = str(series_info.get("title") or "").strip()
         series_key = str(series_info.get("series_key") or series_info.get("canonical_url") or f"/{title}").strip()
         subtitle = format_subtitle(str(episode_info.get("subtitle") or "").strip())
+        ep_url = episode_info.get("ep_url")
         part_no = int(episode_info.get("part") or 1)
         total_parts = int(episode_info.get("total_parts") or 1)
         part_images = episode_info.get("images") or []
@@ -383,8 +466,6 @@ def decode_and_save_to_db(msg_text: str):
         if not title or not subtitle:
             log_and_print("   ❌ 필수 필드(title/subtitle) 누락으로 스킵", "warning")
             return False
-
-        now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         with get_list_db() as con:
             con.execute(
@@ -459,7 +540,7 @@ def decode_and_save_to_db(msg_text: str):
             if len(received_part_nums) < expected_total:
                 con.commit()
                 log_and_print(
-                    f"      ⏳ [{target_table}] {title} > {subtitle} 파트 수신 중 "
+                    f"      ⏳ [{ep_type}] {title} > {subtitle} 파트 수신 중 "
                     f"({len(received_part_nums)}/{expected_total})"
                 )
                 return True
@@ -478,40 +559,27 @@ def decode_and_save_to_db(msg_text: str):
                     if img_num in seen_nums:
                         continue
                     seen_nums.add(img_num)
-                    merged_images.append((img_num, raw_src))
+                    merged_images.append({"num": f"{img_num:03d}", "src": raw_src})
 
-            merged_images.sort(key=lambda x: x[0])
+            merged_images.sort(key=lambda x: int(x["num"]))
             total_img_count = len(merged_images)
 
             if total_img_count == 0:
                 con.commit()
-                log_and_print(f"      ⚠️ [{target_table}] {title} > {subtitle} 이미지 목록이 비어 있음", "warning")
+                log_and_print(f"      ⚠️ [{ep_type}] {title} > {subtitle} 이미지 목록이 비어 있음", "warning")
                 return False
 
-            old_first = con.execute(
-                f"SELECT WEBTOON_IMAGE FROM {target_table} WHERE TITLE=? AND SUBTITLE=? AND WEBTOON_IMAGE_NUMBER=?",
-                (title, subtitle, merged_images[0][0]),
-            ).fetchone()
-
-            if old_first and old_first[0]:
-                old_pure = str(old_first[0]).split("?")[0].strip()
-                new_pure = str(merged_images[0][1]).split("?")[0].strip()
-                if old_pure != new_pure:
-                    log_and_print(f"🔄 [{target_table}] {title} > {subtitle} : 최신 이미지 주소 업데이트 감지")
-
-            con.execute(f"DELETE FROM {target_table} WHERE TITLE=? AND SUBTITLE=?", (title, subtitle))
-
-            success_count = 0
-            for img_num, raw_src in merged_images:
-                con.execute(
-                    f"""
-                    INSERT INTO {target_table}
-                    (TITLE, SUBTITLE, WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT)
-                    VALUES (?, ?, ?, ?, ?)
-                    """,
-                    (title, subtitle, raw_src, img_num, total_img_count),
-                )
-                success_count += 1
+            saved_count = _upsert_episode_record(
+                con=con,
+                ep_type=ep_type,
+                series_key=series_key,
+                title=title,
+                subtitle=subtitle,
+                images=merged_images,
+                ep_url=ep_url,
+                site="WEB",
+                now_str=now_str,
+            )
 
             con.execute(
                 "DELETE FROM EPISODE_PARTS WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
@@ -520,8 +588,8 @@ def decode_and_save_to_db(msg_text: str):
             con.commit()
 
         log_and_print(
-            f"      ✨ [{target_table}] {title} > {subtitle} 병합 저장 완료 "
-            f"({success_count}/{total_img_count}장, {expected_total}파트)"
+            f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
+            f"({saved_count}/{total_img_count}장, {expected_total}파트)"
         )
         return True
 
@@ -542,6 +610,85 @@ def format_subtitle(sub):
         number = match.group(1)
         return sub.replace(number, f"{int(number):03d}")
     return sub
+
+
+def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter: str | None):
+    """EPISODES(JSON)를 우선 읽고, 없으면 기존 TOON/TOON_NORMAL에서 태스크 목록을 구성합니다."""
+    con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
+    tasks = []
+
+    ep_query = (
+        "SELECT e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT "
+        "FROM EPISODES e "
+        "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
+        "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0"
+    )
+    ep_params = [gbun]
+    if title_filter:
+        ep_query += " AND e.TITLE LIKE ?"
+        ep_params.append(f"%{title_filter}%")
+    if sub_filter:
+        ep_query += " AND e.SUBTITLE LIKE ?"
+        ep_params.append(f"%{sub_filter}%")
+    ep_query += " ORDER BY e.TITLE ASC, e.SUBTITLE ASC"
+
+    ep_rows = con_l.execute(ep_query, ep_params).fetchall()
+    seen_keys = set()
+
+    for r in ep_rows:
+        raw_title = r["TITLE"]
+        raw_sub = r["SUBTITLE"]
+        seen_keys.add((raw_title, raw_sub))
+        try:
+            parsed_imgs = json.loads(r["IMAGES_JSON"]) if r["IMAGES_JSON"] else []
+        except Exception:
+            parsed_imgs = []
+
+        img_list = []
+        for idx, item in enumerate(parsed_imgs, start=1):
+            if isinstance(item, dict):
+                src = str(item.get("src") or "").strip()
+                raw_num = str(item.get("num") if item.get("num") is not None else idx).strip()
+            else:
+                src = str(item or "").strip()
+                raw_num = str(idx)
+            if not src:
+                continue
+            m_num = re.search(r"(\d+)", raw_num)
+            num_int = int(m_num.group(1)) if m_num else idx
+            img_list.append((src, num_int))
+
+        if img_list:
+            tasks.append((raw_title, raw_sub, img_list))
+
+    db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
+    flat_query = (
+        f"SELECT a.TITLE, a.SUBTITLE FROM {db_table} a "
+        f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
+        f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0"
+    )
+    flat_params = []
+    if title_filter:
+        flat_query += " AND a.TITLE LIKE ?"
+        flat_params.append(f"%{title_filter}%")
+    if sub_filter:
+        flat_query += " AND a.SUBTITLE LIKE ?"
+        flat_params.append(f"%{sub_filter}%")
+    flat_query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
+
+    for t_title, t_sub in con_l.execute(flat_query, flat_params).fetchall():
+        if (t_title, t_sub) in seen_keys:
+            continue
+        rows = con_l.execute(
+            f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
+            f"WHERE TITLE=? AND SUBTITLE=? ORDER BY WEBTOON_IMAGE_NUMBER ASC",
+            (t_title, t_sub),
+        ).fetchall()
+        img_list = [(str(r[0]).strip(), int(r[1])) for r in rows if r[0]]
+        if img_list:
+            tasks.append((t_title, t_sub, img_list))
+
+    return tasks
 
 
 # --- [4. 강화된 다운로드 엔진] ---
@@ -571,47 +718,23 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
             log_and_print(f"!!! [중단] 디스크 공간 부족: {free_gb}GB 남음", "error")
             return
 
-        db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
         active_base_url = get_active_base_url()
 
         target_gbun_path = os.path.join(WEBTOON_PATH, gbun)
         os.makedirs(target_gbun_path, exist_ok=True)
 
         with get_list_db() as con_l:
-            con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
-            query = (
-                f"SELECT a.TITLE, a.SUBTITLE FROM {db_table} a "
-                f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
-                f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0"
-            )
-            params = []
-            if title_filter:
-                query += " AND a.TITLE LIKE ?"
-                params.append(f"%{title_filter}%")
-            if sub_filter:
-                query += " AND a.SUBTITLE LIKE ?"
-                params.append(f"%{sub_filter}%")
-            query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
-
-            targets = con_l.execute(query, params).fetchall()
+            targets = _load_download_tasks(con_l, gbun, title_filter, sub_filter)
             log_and_print(f">> 분석 결과: {len(targets)}건 대기 중")
 
-            for t_title, t_sub in targets:
-                raw_title = t_title
-                raw_sub = t_sub
-
-                t_title_clean = sanitize_filename(t_title.replace(" ", "").strip())
-                t_sub_clean = sanitize_filename(t_sub.replace(" ", "").strip())
+            for raw_title, raw_sub, img_list in targets:
+                t_title = raw_title
+                t_title_clean = sanitize_filename(raw_title.replace(" ", "").strip())
+                t_sub_clean = sanitize_filename(raw_sub.replace(" ", "").strip())
                 formatted_sub = format_subtitle(t_sub_clean)
 
                 try:
                     log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub}")
-
-                    img_list = con_l.execute(
-                        f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
-                        f"WHERE TITLE=? AND SUBTITLE=? ORDER BY WEBTOON_IMAGE_NUMBER ASC",
-                        (raw_title, raw_sub),
-                    ).fetchall()
 
                     cur_c = len(img_list)
                     tar_c = cur_c
@@ -744,12 +867,18 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                             with get_status_db() as con_s:
                                 con_s.execute("INSERT OR REPLACE INTO STATUS (TITLE, SUBTITLE, COMPLETE) VALUES (?,?,?)", (raw_title, raw_sub, 'True'))
                                 con_s.commit()
+                            with get_list_db() as con_done:
+                                con_done.execute(
+                                    "UPDATE EPISODES SET COMPLETE = 'True' WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ?",
+                                    (gbun, raw_title, raw_sub),
+                                )
+                                con_done.commit()
                             log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} DB등록 완료")
                         else:
                             log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 검증 실패로 인해 이번 주기 DB 완료 등록 보류")
 
                 except Exception as loop_e:
-                    logger.error(f"회차 처리 중 오류 [{gbun}] {t_title} - {t_sub} : {loop_e}")
+                    logger.error(f"회차 처리 중 오류 [{gbun}] {t_title} - {raw_sub} : {loop_e}")
 
         logger.info(f"== [{gbun}] 다운로드 엔진 완료 ==")
 
@@ -770,7 +899,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 def index():
     if not session.get('logFlag'):
         return redirect(url_for('main.index'))
-    bot_token = get_config('bot_token')
+    bot_token = get_config('bot_token') or DEFAULT_BOT_TOKEN
     chat_id = get_config('chat_id')
     return render_template('webtoon.html', gbun='adult', bot_token=bot_token, chat_id=chat_id)
 
