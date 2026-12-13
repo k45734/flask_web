@@ -29,6 +29,7 @@ STATUS_DB = at[0] + '/data/db/webtoon_status.db'
 WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
+DEFAULT_BOT_TOKEN = "6269604703:AAEe51EQPIUnZ14qFRLgXXHDbSrc5FkM8qo"
 
 os.makedirs(WEBTOON_PATH, exist_ok=True)
 os.makedirs(os.path.dirname(LIST_DB), exist_ok=True)
@@ -219,7 +220,7 @@ def tel_send_message(dummy=None):
     """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신"""
     log_and_print("=== 텔레그램 데이터 동기화 엔진 가동 ===")
 
-    token = get_config('bot_token')
+    token = (get_config('bot_token') or DEFAULT_BOT_TOKEN).strip()
     if not token:
         log_and_print("!!! [중단] 봇 토큰이 설정되지 않았습니다.", "error")
         return
