@@ -3,9 +3,16 @@ import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zip
 from flask import Blueprint, render_template, request, session, redirect, url_for
 from bs4 import BeautifulSoup as bs
 from datetime import datetime
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 from apscheduler.triggers.cron import CronTrigger
 import zlib
+
+try:
+    from curl_cffi import requests as cffi_requests
+    HAS_CURL_CFFI = True
+except ImportError:
+    cffi_requests = None
+    HAS_CURL_CFFI = False
 
 # [필수 라이브러리 및 스케줄러]
 try:
@@ -30,6 +37,13 @@ WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 DEFAULT_BOT_TOKEN = "6269604703:AAEe51EQPIUnZ14qFRLgXXHDbSrc5FkM8qo"
+
+DEFAULT_HEADERS = {
+    'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
+    'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
+    'Accept-Language': 'ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7',
+    'Cache-Control': 'no-cache',
+}
 
 os.makedirs(WEBTOON_PATH, exist_ok=True)
 os.makedirs(os.path.dirname(LIST_DB), exist_ok=True)
@@ -378,9 +392,6 @@ def decode_and_save_to_db(msg_text: str):
         payload = decode_data_z_message(msg_text)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
-        # -------------------------------------------------------
-        # 1) 구형 list 포맷 호환 처리
-        # -------------------------------------------------------
         if isinstance(payload, list):
             if not payload:
                 log_and_print("   ⚠️ 빈 리스트 DATA_Z 패키지 스킵", "warning")
@@ -442,9 +453,6 @@ def decode_and_save_to_db(msg_text: str):
                 con.commit()
             return True
 
-        # -------------------------------------------------------
-        # 2) 신형 dict 포맷 처리
-        # -------------------------------------------------------
         if not isinstance(payload, dict):
             log_and_print(f"   ❌ 지원하지 않는 DATA_Z 타입: {type(payload).__name__}", "warning")
             return False
@@ -708,6 +716,11 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
         log_and_print(f"❌ Lock 파일 생성 실패: {e}", "error")
         return
 
+    host_backoff = {}
+    http_client = cffi_requests.Session() if HAS_CURL_CFFI else requests.Session()
+    if not HAS_CURL_CFFI:
+        http_client.headers.update(DEFAULT_HEADERS)
+
     try:
         logger.info(f"== [{gbun}] 다운로드 엔진 가동 ==")
 
@@ -749,30 +762,53 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                         for raw_img_url, img_num in img_list:
                             img_url = resolve_image_url(raw_img_url, active_base_url)
                             img_file = os.path.join(f_path, f"{int(img_num):03d}.jpg")
+                            host = urlparse(img_url).netloc
                             success = False
-                            for attempt in range(3):
-                                if not os.path.exists(img_file) or os.path.getsize(img_file) < 1:
+
+                            if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
+                                success = True
+                            else:
+                                max_attempts = 5
+                                for attempt in range(max_attempts):
+                                    if host in host_backoff and host_backoff[host] > 0:
+                                        time.sleep(min(host_backoff[host], 5.0))
                                     try:
-                                        headers = {
-                                            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36',
-                                            'Referer': active_base_url + "/",
-                                        }
-                                        r = requests.get(img_url, timeout=15, headers=headers)
+                                        if HAS_CURL_CFFI:
+                                            r = http_client.get(
+                                                img_url,
+                                                headers=DEFAULT_HEADERS,
+                                                impersonate="chrome124",
+                                                timeout=20,
+                                            )
+                                        else:
+                                            r = http_client.get(img_url, timeout=20)
+
                                         if r.status_code == 200 and len(r.content) > 0:
                                             with open(img_file, 'wb') as f:
                                                 f.write(r.content)
                                             success = True
+                                            host_backoff[host] = max(0.0, host_backoff.get(host, 0.0) - 0.25)
+                                            time.sleep(0.25)
                                             break
                                         else:
-                                            log_and_print(f"  - [{gbun}] {t_title} - {formatted_sub} [시도 {attempt}/3] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}")
-                                            time.sleep(1)
+                                            wait_sec = min(1.5 * (2 ** attempt), 10.0)
+                                            log_and_print(
+                                                f"  - [{gbun}] {t_title} - {formatted_sub} "
+                                                f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
+                                            )
+                                            time.sleep(wait_sec)
                                     except Exception as e:
-                                        log_and_print(f"  - [{gbun}] {t_title} - {formatted_sub} [시도 {attempt}/3] 에러 발생 ({int(img_num):03d}.jpg): {e}")
-                                        time.sleep(1)
-                                        continue
-                                else:
-                                    success = True
-                                    break
+                                        err_msg = str(e)
+                                        is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
+                                        if is_reset:
+                                            host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
+                                        wait_sec = min(1.5 * (2 ** attempt), 10.0)
+                                        log_and_print(
+                                            f"  - [{gbun}] {t_title} - {formatted_sub} "
+                                            f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
+                                        )
+                                        time.sleep(wait_sec)
+
                             if not success:
                                 log_and_print(f"!!! [최종 실패] 이미지 URL 확인 필요: {int(img_num):03d}.jpg")
                                 log_and_print(f" [{gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
@@ -886,6 +922,10 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
         logger.error(f"Down Error: {e}")
 
     finally:
+        try:
+            http_client.close()
+        except Exception:
+            pass
         if os.path.exists(LOCK_FILE):
             try:
                 os.remove(LOCK_FILE)
