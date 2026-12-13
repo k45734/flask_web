@@ -279,11 +279,92 @@ def tel_send_message(dummy=None):
 
 def decode_and_save_to_db(msg_text: str):
     """
-    DATA_Z 페이로드({type, series, episode})를 해독하고, 파트 조립 후
-    SERIES_META 및 TOON / TOON_NORMAL 테이블에 적재합니다.
+    DATA_Z 페이로드를 해독합니다.
+    - 신형 dict 포맷: {"type": ..., "series": {...}, "episode": {...}}
+    - 구형 list 포맷: [[type, title, subtitle, img_url, img_num, total_count], ...] 또는 [type, title, subtitle, ...]
+    둘 다 자동 호환하여 DB에 적재합니다.
     """
     try:
         payload = decode_data_z_message(msg_text)
+
+        # -------------------------------------------------------
+        # 1) 구형 list 포맷 호환 처리
+        # -------------------------------------------------------
+        if isinstance(payload, list):
+            if not payload:
+                log_and_print("   ⚠️ 빈 리스트 DATA_Z 패키지 스킵", "warning")
+                return False
+
+            # 단일 행 리스트 [type, title, subtitle, ...] 인 경우 2차원 리스트로 정규화
+            rows_data = [payload] if not isinstance(payload[0], (list, dict)) else payload
+            grouped_rows = {}
+
+            for item in rows_data:
+                if isinstance(item, dict):
+                    ep_type = str(item.get("type") or item.get("gbun") or "normal").strip().lower()
+                    title = str(item.get("title") or item.get("TITLE") or "").strip()
+                    subtitle = format_subtitle(str(item.get("subtitle") or item.get("SUBTITLE") or "").strip())
+                    raw_src = str(item.get("src") or item.get("url") or item.get("WEBTOON_IMAGE") or "").strip()
+                    raw_num = item.get("num") or item.get("WEBTOON_IMAGE_NUMBER") or 0
+                elif isinstance(item, (list, tuple)) and len(item) >= 4:
+                    ep_type = str(item[0] or "normal").strip().lower()
+                    title = str(item[1] or "").strip()
+                    subtitle = format_subtitle(str(item[2] or "").strip())
+                    raw_src = str(item[3] or "").strip()
+                    raw_num = item[4] if len(item) >= 5 else 0
+                else:
+                    continue
+
+                if not title or not subtitle or not raw_src:
+                    continue
+
+                m_num = re.search(r"(\d+)", str(raw_num or ""))
+                img_num = int(m_num.group(1)) if m_num else 0
+                grouped_rows.setdefault((ep_type, title, subtitle), []).append((img_num, raw_src))
+
+            if not grouped_rows:
+                log_and_print("   ⚠️ 구형 리스트 패키지에서 유효한 이미지 행을 찾지 못함", "warning")
+                return False
+
+            with get_list_db() as con:
+                for (ep_type, title, subtitle), img_pairs in grouped_rows.items():
+                    target_table = "TOON" if ep_type == "adult" else "TOON_NORMAL"
+                    # 번호가 없는 항목은 순서대로 번호 보정
+                    normalized_pairs = []
+                    seen_nums = set()
+                    for idx_p, (inum, src) in enumerate(img_pairs, start=1):
+                        final_num = inum if inum > 0 else idx_p
+                        if final_num in seen_nums:
+                            continue
+                        seen_nums.add(final_num)
+                        normalized_pairs.append((final_num, src))
+
+                    normalized_pairs.sort(key=lambda x: x[0])
+                    total_img_count = len(normalized_pairs)
+
+                    con.execute(f"DELETE FROM {target_table} WHERE TITLE=? AND SUBTITLE=?", (title, subtitle))
+                    for img_num, raw_src in normalized_pairs:
+                        con.execute(
+                            f"""
+                            INSERT INTO {target_table}
+                            (TITLE, SUBTITLE, WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT)
+                            VALUES (?, ?, ?, ?, ?)
+                            """,
+                            (title, subtitle, raw_src, img_num, total_img_count),
+                        )
+                    log_and_print(
+                        f"      ✨ [구형호환/{target_table}] {title} > {subtitle} 저장 완료 ({total_img_count}장)"
+                    )
+                con.commit()
+            return True
+
+        # -------------------------------------------------------
+        # 2) 신형 dict 포맷 처리
+        # -------------------------------------------------------
+        if not isinstance(payload, dict):
+            log_and_print(f"   ❌ 지원하지 않는 DATA_Z 타입: {type(payload).__name__}", "warning")
+            return False
+
         ep_type = str(payload.get("type") or "normal").strip().lower()
         is_adult = 1 if ep_type == "adult" else 0
         target_table = "TOON" if is_adult == 1 else "TOON_NORMAL"
