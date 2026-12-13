@@ -1,5 +1,5 @@
 ﻿#-*- coding: utf-8 -*-
-import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io
+import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io, subprocess
 from flask import Blueprint, render_template, request, session, redirect, url_for
 from bs4 import BeautifulSoup as bs
 from datetime import datetime
@@ -38,6 +38,11 @@ SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 DEFAULT_BOT_TOKEN = "6269604703:AAEe51EQPIUnZ14qFRLgXXHDbSrc5FkM8qo"
 
+# 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
+# 예: TRAP_DHASH_HEXES = {"0123456789abcdef", ...}
+TRAP_DHASH_HEXES: set[str] = set()
+TRAP_HAMMING_THRESHOLD: int = 6
+
 DEFAULT_HEADERS = {
     'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36',
     'Accept': 'image/avif,image/webp,image/apng,image/*,*/*;q=0.8',
@@ -58,6 +63,67 @@ def log_and_print(msg, level="info"):
     elif level == "warning":
         logger.warning(msg)
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def compute_dhash_hex(image_path: str) -> str | None:
+    """
+    ffmpeg를 이용해 이미지를 9x8 그레이스케일 raw 픽셀로 변환한 뒤
+    가로 인접 픽셀 비교 기반 64-bit dHash hex 문자열을 반환합니다.
+    """
+    if not os.path.exists(image_path) or os.path.getsize(image_path) <= 0:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                "ffmpeg",
+                "-v", "error",
+                "-i", image_path,
+                "-vf", "scale=9:8:flags=lanczos,format=gray",
+                "-f", "rawvideo",
+                "pipe:1",
+            ],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=15,
+            check=False,
+        )
+        raw = proc.stdout
+        if len(raw) != 72:
+            return None
+
+        bits = 0
+        for row in range(8):
+            offset = row * 9
+            for col in range(8):
+                bits = (bits << 1) | (1 if raw[offset + col] > raw[offset + col + 1] else 0)
+        return f"{bits:016x}"
+    except Exception as e:
+        logger.warning(f"dHash 계산 실패 ({image_path}): {e}")
+        return None
+
+
+def hamming_distance_hex(h1: str, h2: str) -> int:
+    """두 16진수 해시 문자열의 Hamming distance를 계산합니다."""
+    try:
+        return (int(h1, 16) ^ int(h2, 16)).bit_count()
+    except Exception:
+        return 64
+
+
+def is_trap_image(image_path: str) -> tuple[bool, str | None, int | None]:
+    """
+    이미지가 트랩(반복/가짜 컷)인지 판별합니다.
+    반환: (is_trap, dhash_hex, min_distance)
+    """
+    if not TRAP_DHASH_HEXES:
+        return False, None, None
+
+    dhash = compute_dhash_hex(image_path)
+    if not dhash:
+        return False, None, None
+
+    min_dist = min(hamming_distance_hex(dhash, trap_hex) for trap_hex in TRAP_DHASH_HEXES)
+    return min_dist <= TRAP_HAMMING_THRESHOLD, dhash, min_dist
 
 
 def get_active_base_url():
@@ -754,164 +820,210 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 
                     log_and_print(f" -> [{gbun.upper()}] {t_title} {formatted_sub} ({cur_c}/{tar_c})")
 
-                    if cur_c > 0:
-                        f_path = os.path.join(target_gbun_path, t_title_clean, formatted_sub)
-                        if not os.path.exists(f_path):
-                            os.makedirs(f_path, exist_ok=True)
+                    if cur_c <= 0:
+                        continue
 
-                        for raw_img_url, img_num in img_list:
-                            img_url = resolve_image_url(raw_img_url, active_base_url)
-                            img_file = os.path.join(f_path, f"{int(img_num):03d}.jpg")
-                            host = urlparse(img_url).netloc
-                            success = False
+                    f_path = os.path.join(target_gbun_path, t_title_clean, formatted_sub)
+                    os.makedirs(f_path, exist_ok=True)
 
-                            if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
-                                success = True
+                    episode_complete_ready = True
+                    trap_count = 0
+                    failed_count = 0
+
+                    for raw_img_url, img_num in img_list:
+                        img_url = resolve_image_url(raw_img_url, active_base_url)
+                        img_file = os.path.join(f_path, f"{int(img_num):03d}.jpg")
+                        host = urlparse(img_url).netloc
+                        success = False
+
+                        if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
+                            is_trap, dhash_hex, min_dist = is_trap_image(img_file)
+                            if is_trap:
+                                trap_count += 1
+                                episode_complete_ready = False
+                                log_and_print(
+                                    f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
+                                    f"dHash={dhash_hex}, dist={min_dist}) -> 미완료 처리",
+                                    "warning",
+                                )
+                                try:
+                                    os.remove(img_file)
+                                except Exception:
+                                    pass
                             else:
-                                max_attempts = 5
-                                for attempt in range(max_attempts):
-                                    if host in host_backoff and host_backoff[host] > 0:
-                                        time.sleep(min(host_backoff[host], 5.0))
-                                    try:
-                                        if HAS_CURL_CFFI:
-                                            r = http_client.get(
-                                                img_url,
-                                                headers=DEFAULT_HEADERS,
-                                                impersonate="chrome124",
-                                                timeout=20,
-                                            )
-                                        else:
-                                            r = http_client.get(img_url, timeout=20)
+                                success = True
+                        else:
+                            max_attempts = 5
+                            for attempt in range(max_attempts):
+                                if host in host_backoff and host_backoff[host] > 0:
+                                    time.sleep(min(host_backoff[host], 5.0))
+                                try:
+                                    if HAS_CURL_CFFI:
+                                        r = http_client.get(
+                                            img_url,
+                                            headers=DEFAULT_HEADERS,
+                                            impersonate="chrome124",
+                                            timeout=20,
+                                        )
+                                    else:
+                                        r = http_client.get(img_url, timeout=20)
 
-                                        if r.status_code == 200 and len(r.content) > 0:
-                                            with open(img_file, 'wb') as f:
-                                                f.write(r.content)
-                                            success = True
-                                            host_backoff[host] = max(0.0, host_backoff.get(host, 0.0) - 0.25)
-                                            time.sleep(0.25)
-                                            break
-                                        else:
-                                            wait_sec = min(1.5 * (2 ** attempt), 10.0)
+                                    if r.status_code == 200 and len(r.content) > 0:
+                                        with open(img_file, 'wb') as f:
+                                            f.write(r.content)
+
+                                        is_trap, dhash_hex, min_dist = is_trap_image(img_file)
+                                        if is_trap:
+                                            trap_count += 1
+                                            episode_complete_ready = False
                                             log_and_print(
-                                                f"  - [{gbun}] {t_title} - {formatted_sub} "
-                                                f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
+                                                f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
+                                                f"dHash={dhash_hex}, dist={min_dist}) -> 미완료 처리",
+                                                "warning",
                                             )
-                                            time.sleep(wait_sec)
-                                    except Exception as e:
-                                        err_msg = str(e)
-                                        is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
-                                        if is_reset:
-                                            host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
+                                            try:
+                                                os.remove(img_file)
+                                            except Exception:
+                                                pass
+                                            break
+
+                                        success = True
+                                        host_backoff[host] = max(0.0, host_backoff.get(host, 0.0) - 0.25)
+                                        time.sleep(0.25)
+                                        break
+                                    else:
                                         wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                         log_and_print(
                                             f"  - [{gbun}] {t_title} - {formatted_sub} "
-                                            f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
+                                            f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
                                         )
+                                        if r.status_code == 404:
+                                            episode_complete_ready = False
                                         time.sleep(wait_sec)
-
-                            if not success:
-                                log_and_print(f"!!! [최종 실패] 이미지 URL 확인 필요: {int(img_num):03d}.jpg")
-                                log_and_print(f" [{gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
-
-                        actual_files = [f for f in os.listdir(f_path) if os.path.isfile(os.path.join(f_path, f))]
-                        if len(actual_files) < tar_c:
-                            log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} [미달] {len(actual_files)}장 수집됨")
-                            continue
-
-                        for file in actual_files:
-                            fp = os.path.join(f_path, file)
-                            try:
-                                with open(fp, 'ab') as f:
-                                    f.flush()
-                                    os.fsync(f.fileno())
-                            except Exception as e:
-                                log_and_print(f"파일 동기화 중 오류: {file} - {e}")
-                        time.sleep(2)
-
-                        is_compression_success = True
-
-                        if str(compress) == '1':
-                            ext = ".cbz" if str(cbz) == '1' else ".zip"
-                            parent_dir = os.path.dirname(f_path)
-                            z_name = os.path.join(parent_dir, f"{formatted_sub}{ext}")
-                            temp_z_name = z_name + ".tmp"
-
-                            max_retries = 3
-                            is_valid_zip = False
-
-                            for retry_attempt in range(1, max_retries + 1):
-                                if os.path.exists(temp_z_name):
-                                    try:
-                                        os.remove(temp_z_name)
-                                    except:
-                                        pass
-
-                                try:
-                                    log_and_print(f"   📦 [{gbun}] 압축 진행 중... (시도 {retry_attempt}/{max_retries})")
-
-                                    with zipfile.ZipFile(temp_z_name, 'w', zipfile.ZIP_DEFLATED) as z:
-                                        for file in sorted(actual_files):
-                                            fp = os.path.join(f_path, file)
-                                            if os.path.exists(fp):
-                                                if os.path.getsize(fp) > 0:
-                                                    z.write(fp, arcname=file)
-                                                else:
-                                                    logger.error(f"⚠️ [{gbun}] {t_title} - {file} 파일이 0바이트라 압축에서 제외됨")
-
-                                    if os.path.exists(temp_z_name) and os.path.getsize(temp_z_name) > 22:
-                                        with zipfile.ZipFile(temp_z_name, 'r') as verify_z:
-                                            bad_file = verify_z.testzip()
-                                            zip_content_list = verify_z.namelist()
-                                            expected_files = sorted([f for f in actual_files if os.path.getsize(os.path.join(f_path, f)) > 0])
-
-                                            if bad_file is None and len(zip_content_list) == len(expected_files) and sorted(zip_content_list) == expected_files:
-                                                is_valid_zip = True
-                                                break
-                                            else:
-                                                log_and_print(f"❌ [검수 실패] {t_title} - {formatted_sub} 목록 대조 불일치 혹은 빈 압축 파일 감지 (재시도)", "error")
-
                                 except Exception as e:
-                                    log_and_print(f"⚠️ [압축 에러] {t_title} - {formatted_sub} (시도 {retry_attempt} 실패): {e}", "error")
+                                    err_msg = str(e)
+                                    is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
+                                    if is_reset:
+                                        host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
+                                    wait_sec = min(1.5 * (2 ** attempt), 10.0)
+                                    log_and_print(
+                                        f"  - [{gbun}] {t_title} - {formatted_sub} "
+                                        f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
+                                    )
+                                    time.sleep(wait_sec)
 
-                                time.sleep(0.5)
+                        if not success:
+                            failed_count += 1
+                            episode_complete_ready = False
+                            log_and_print(f"!!! [최종 실패] 이미지 URL 확인 필요: {int(img_num):03d}.jpg")
+                            log_and_print(f" [{gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
 
-                            if is_valid_zip:
-                                if os.path.exists(z_name):
-                                    try:
-                                        os.remove(z_name)
-                                    except:
-                                        pass
+                    actual_files = [
+                        f for f in os.listdir(f_path)
+                        if os.path.isfile(os.path.join(f_path, f)) and os.path.getsize(os.path.join(f_path, f)) > 0
+                    ]
 
-                                shutil.move(temp_z_name, z_name)
+                    if not episode_complete_ready or failed_count > 0 or trap_count > 0 or len(actual_files) < tar_c:
+                        log_and_print(
+                            f"-> [{gbun}] {t_title} - {formatted_sub} [미완료 보류] "
+                            f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}"
+                        )
+                        continue
 
-                                if os.path.exists(z_name) and os.path.getsize(z_name) > 22:
-                                    shutil.rmtree(f_path, ignore_errors=True)
-                                    log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 1:1 목록 대조 및 무결성 검수 통과 완료 (원본 정리)")
-                                else:
-                                    log_and_print(f"⚠️ [경고] {t_title} - {formatted_sub} 최종 파일이 빈 껍데기(22바이트)로 확인됨! 원본 보존.", "error")
-                                    is_compression_success = False
+                    for file in actual_files:
+                        fp = os.path.join(f_path, file)
+                        try:
+                            with open(fp, 'ab') as f:
+                                f.flush()
+                                os.fsync(f.fileno())
+                        except Exception as e:
+                            log_and_print(f"파일 동기화 중 오류: {file} - {e}")
+                    time.sleep(2)
+
+                    is_compression_success = True
+
+                    if str(compress) == '1':
+                        ext = ".cbz" if str(cbz) == '1' else ".zip"
+                        parent_dir = os.path.dirname(f_path)
+                        z_name = os.path.join(parent_dir, f"{formatted_sub}{ext}")
+                        temp_z_name = z_name + ".tmp"
+
+                        max_retries = 3
+                        is_valid_zip = False
+
+                        for retry_attempt in range(1, max_retries + 1):
+                            if os.path.exists(temp_z_name):
+                                try:
+                                    os.remove(temp_z_name)
+                                except:
+                                    pass
+
+                            try:
+                                log_and_print(f"   📦 [{gbun}] 압축 진행 중... (시도 {retry_attempt}/{max_retries})")
+
+                                with zipfile.ZipFile(temp_z_name, 'w', zipfile.ZIP_DEFLATED) as z:
+                                    for file in sorted(actual_files):
+                                        fp = os.path.join(f_path, file)
+                                        if os.path.exists(fp):
+                                            if os.path.getsize(fp) > 0:
+                                                z.write(fp, arcname=file)
+                                            else:
+                                                logger.error(f"⚠️ [{gbun}] {t_title} - {file} 파일이 0바이트라 압축에서 제외됨")
+
+                                if os.path.exists(temp_z_name) and os.path.getsize(temp_z_name) > 22:
+                                    with zipfile.ZipFile(temp_z_name, 'r') as verify_z:
+                                        bad_file = verify_z.testzip()
+                                        zip_content_list = verify_z.namelist()
+                                        expected_files = sorted([f for f in actual_files if os.path.getsize(os.path.join(f_path, f)) > 0])
+
+                                        if bad_file is None and len(zip_content_list) == len(expected_files) and sorted(zip_content_list) == expected_files:
+                                            is_valid_zip = True
+                                            break
+                                        else:
+                                            log_and_print(f"❌ [검수 실패] {t_title} - {formatted_sub} 목록 대조 불일치 혹은 빈 압축 파일 감지 (재시도)", "error")
+
+                            except Exception as e:
+                                log_and_print(f"⚠️ [압축 에러] {t_title} - {formatted_sub} (시도 {retry_attempt} 실패): {e}", "error")
+
+                            time.sleep(0.5)
+
+                        if is_valid_zip:
+                            if os.path.exists(z_name):
+                                try:
+                                    os.remove(z_name)
+                                except:
+                                    pass
+
+                            shutil.move(temp_z_name, z_name)
+
+                            if os.path.exists(z_name) and os.path.getsize(z_name) > 22:
+                                shutil.rmtree(f_path, ignore_errors=True)
+                                log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 1:1 목록 대조 및 무결성 검수 통과 완료 (원본 정리)")
                             else:
-                                log_and_print(f"💥 [치명적 오류] {t_title} - {formatted_sub} 총 {max_retries}회 대조 검수 실패. 다음 주기에 재시도합니다.", "error")
-                                if os.path.exists(temp_z_name):
-                                    try:
-                                        os.remove(temp_z_name)
-                                    except:
-                                        pass
+                                log_and_print(f"⚠️ [경고] {t_title} - {formatted_sub} 최종 파일이 빈 껍데기(22바이트)로 확인됨! 원본 보존.", "error")
                                 is_compression_success = False
-
-                        if is_compression_success:
-                            with get_status_db() as con_s:
-                                con_s.execute("INSERT OR REPLACE INTO STATUS (TITLE, SUBTITLE, COMPLETE) VALUES (?,?,?)", (raw_title, raw_sub, 'True'))
-                                con_s.commit()
-                            with get_list_db() as con_done:
-                                con_done.execute(
-                                    "UPDATE EPISODES SET COMPLETE = 'True' WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ?",
-                                    (gbun, raw_title, raw_sub),
-                                )
-                                con_done.commit()
-                            log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} DB등록 완료")
                         else:
-                            log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 검증 실패로 인해 이번 주기 DB 완료 등록 보류")
+                            log_and_print(f"💥 [치명적 오류] {t_title} - {formatted_sub} 총 {max_retries}회 대조 검수 실패. 다음 주기에 재시도합니다.", "error")
+                            if os.path.exists(temp_z_name):
+                                try:
+                                    os.remove(temp_z_name)
+                                except:
+                                    pass
+                            is_compression_success = False
+
+                    if is_compression_success:
+                        with get_status_db() as con_s:
+                            con_s.execute("INSERT OR REPLACE INTO STATUS (TITLE, SUBTITLE, COMPLETE) VALUES (?,?,?)", (raw_title, raw_sub, 'True'))
+                            con_s.commit()
+                        with get_list_db() as con_done:
+                            con_done.execute(
+                                "UPDATE EPISODES SET COMPLETE = 'True' WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ?",
+                                (gbun, raw_title, raw_sub),
+                            )
+                            con_done.commit()
+                        log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} DB등록 완료")
+                    else:
+                        log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 검증 실패로 인해 이번 주기 DB 완료 등록 보류")
 
                 except Exception as loop_e:
                     logger.error(f"회차 처리 중 오류 [{gbun}] {t_title} - {raw_sub} : {loop_e}")
