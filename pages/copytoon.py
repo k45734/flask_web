@@ -39,7 +39,6 @@ DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 DEFAULT_BOT_TOKEN = "6269604703:AAEe51EQPIUnZ14qFRLgXXHDbSrc5FkM8qo"
 
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
-# 예: TRAP_DHASH_HEXES = {"0123456789abcdef", ...}
 TRAP_DHASH_HEXES: set[str] = {
     "96130f0b00480000",
     "17130f0240000000",
@@ -193,6 +192,16 @@ def resolve_image_url(img_url: str, base_url: str | None = None) -> str:
     return urljoin(b + "/", u.lstrip("/"))
 
 
+def _ensure_episode_columns(con):
+    """기존 EPISODES 테이블에 누락된 컬럼이 있으면 추가합니다."""
+    cols = {
+        row["name"].upper()
+        for row in con.execute("PRAGMA table_info(EPISODES)").fetchall()
+    }
+    if "TOON_IMG_CHANGE_COUNT" not in cols:
+        con.execute("ALTER TABLE EPISODES ADD COLUMN TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0")
+
+
 def get_list_db():
     con = sqlite3.connect(LIST_DB, timeout=300)
     con.row_factory = sqlite3.Row
@@ -208,9 +217,10 @@ def get_list_db():
         "CREATE TABLE IF NOT EXISTS EPISODES ("
         "EP_TYPE TEXT NOT NULL, SERIES_KEY TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
         "SITE TEXT DEFAULT 'WEB', EP_URL TEXT, IMAGES_JSON TEXT, IMG_COUNT INTEGER DEFAULT 0, "
-        "COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
+        "TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0, COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
         "PRIMARY KEY (EP_TYPE, SERIES_KEY, SUBTITLE))"
     )
+    _ensure_episode_columns(con)
     con.execute(
         "CREATE TABLE IF NOT EXISTS EPISODE_PARTS ("
         "EP_TYPE TEXT NOT NULL, SERIES_KEY TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
@@ -255,6 +265,52 @@ def set_config(key, value):
         con.commit()
 
 
+def _parse_change_count(raw_val) -> int | None:
+    """TOON_IMG_CHANGE_COUNT 값을 정수로 파싱합니다. 없으면 None을 반환합니다."""
+    if raw_val is None or raw_val == "":
+        return None
+    try:
+        return int(raw_val)
+    except (ValueError, TypeError):
+        return None
+
+
+def _should_update_episode(
+    con,
+    ep_type: str,
+    series_key: str,
+    subtitle: str,
+    incoming_change_count: int | None,
+) -> tuple[bool, int | None, str]:
+    """
+    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT와 비교해 갱신 여부를 판단합니다.
+    - 기존 행이 없으면 갱신 (True)
+    - 수신 값에 toon_img_change_count가 없으면(None) 갱신 (True)
+    - 수신 값이 기존 값보다 높으면 갱신 (True)
+    - 수신 값이 기존 값보다 낮거나 같으면 스킵 (False)
+    반환: (should_update, existing_change_count, reason)
+    """
+    row = con.execute(
+        "SELECT TOON_IMG_CHANGE_COUNT FROM EPISODES WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
+        (ep_type, series_key, subtitle),
+    ).fetchone()
+
+    if row is None:
+        return True, None, "신규 회차"
+
+    existing_count = _parse_change_count(row["TOON_IMG_CHANGE_COUNT"])
+    if existing_count is None:
+        existing_count = 0
+
+    if incoming_change_count is None:
+        return True, existing_count, "변경 카운트 필드 없음(기존 호환 갱신)"
+
+    if incoming_change_count > existing_count:
+        return True, existing_count, f"변경 카운트 증가 ({existing_count} -> {incoming_change_count})"
+
+    return False, existing_count, f"변경 카운트 미증가 ({existing_count} >= {incoming_change_count})"
+
+
 def _sync_flat_rows(con, ep_type: str, title: str, subtitle: str, images: list[dict]):
     """기존 down() / 화면 쿼리 호환을 위해 TOON / TOON_NORMAL 행도 함께 동기화합니다."""
     target_table = "TOON" if ep_type == "adult" else "TOON_NORMAL"
@@ -287,8 +343,23 @@ def _upsert_episode_record(
     ep_url: str | None = None,
     site: str = "WEB",
     now_str: str | None = None,
-):
-    """DATA_Z 기준 회차(EPISODES)를 저장하고 평탄화 테이블도 동기화합니다."""
+    toon_img_change_count: int | None = None,
+) -> tuple[bool, int]:
+    """
+    DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
+    반환: (updated, img_count)
+    """
+    should_update, existing_count, reason = _should_update_episode(
+        con=con,
+        ep_type=ep_type,
+        series_key=series_key,
+        subtitle=subtitle,
+        incoming_change_count=toon_img_change_count,
+    )
+    if not should_update:
+        log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 업데이트 스킵 ({reason})")
+        return False, 0
+
     ts = now_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     normalized_imgs = []
     seen_nums = set()
@@ -315,27 +386,44 @@ def _upsert_episode_record(
     normalized_imgs.sort(key=lambda x: int(re.search(r"(\d+)", str(x["num"])).group(1)))
     img_count = len(normalized_imgs)
     images_json = json.dumps(normalized_imgs, ensure_ascii=False)
+    effective_change_count = (
+        toon_img_change_count
+        if toon_img_change_count is not None
+        else (existing_count if existing_count is not None else 0)
+    )
 
     con.execute(
         """
         INSERT INTO EPISODES (
             EP_TYPE, SERIES_KEY, TITLE, SUBTITLE, SITE, EP_URL,
-            IMAGES_JSON, IMG_COUNT, COMPLETE, UPDATED_AT
+            IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, COMPLETE, UPDATED_AT
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
         ON CONFLICT(EP_TYPE, SERIES_KEY, SUBTITLE) DO UPDATE SET
             TITLE = EXCLUDED.TITLE,
             SITE = COALESCE(EXCLUDED.SITE, EPISODES.SITE),
             EP_URL = COALESCE(EXCLUDED.EP_URL, EPISODES.EP_URL),
             IMAGES_JSON = EXCLUDED.IMAGES_JSON,
             IMG_COUNT = EXCLUDED.IMG_COUNT,
+            TOON_IMG_CHANGE_COUNT = EXCLUDED.TOON_IMG_CHANGE_COUNT,
             COMPLETE = 'False',
             UPDATED_AT = EXCLUDED.UPDATED_AT
         """,
-        (ep_type, series_key, title, subtitle, site, ep_url, images_json, img_count, ts),
+        (
+            ep_type,
+            series_key,
+            title,
+            subtitle,
+            site,
+            ep_url,
+            images_json,
+            img_count,
+            effective_change_count,
+            ts,
+        ),
     )
     _sync_flat_rows(con, ep_type, title, subtitle, normalized_imgs)
-    return img_count
+    return True, img_count
 
 
 # --- [2. DB 최적화 엔진] ---
@@ -503,6 +591,7 @@ def decode_and_save_to_db(msg_text: str):
 
             rows_data = [payload] if not isinstance(payload[0], (list, dict)) else payload
             grouped_rows = {}
+            grouped_change_counts = {}
 
             for item in rows_data:
                 if isinstance(item, dict):
@@ -511,12 +600,18 @@ def decode_and_save_to_db(msg_text: str):
                     subtitle = format_subtitle(str(item.get("subtitle") or item.get("SUBTITLE") or "").strip())
                     raw_src = str(item.get("src") or item.get("url") or item.get("WEBTOON_IMAGE") or "").strip()
                     raw_num = item.get("num") or item.get("WEBTOON_IMAGE_NUMBER") or 0
+                    raw_chg = _parse_change_count(
+                        item.get("toon_img_change_count")
+                        if "toon_img_change_count" in item
+                        else item.get("TOON_IMG_CHANGE_COUNT")
+                    )
                 elif isinstance(item, (list, tuple)) and len(item) >= 4:
                     ep_type = str(item[0] or "normal").strip().lower()
                     title = str(item[1] or "").strip()
                     subtitle = format_subtitle(str(item[2] or "").strip())
                     raw_src = str(item[3] or "").strip()
                     raw_num = item[4] if len(item) >= 5 else 0
+                    raw_chg = _parse_change_count(item[5]) if len(item) >= 6 else None
                 else:
                     continue
 
@@ -525,7 +620,11 @@ def decode_and_save_to_db(msg_text: str):
 
                 m_num = re.search(r"(\d+)", str(raw_num or ""))
                 img_num = int(m_num.group(1)) if m_num else 0
-                grouped_rows.setdefault((ep_type, title, subtitle), []).append((img_num, raw_src))
+                key = (ep_type, title, subtitle)
+                grouped_rows.setdefault(key, []).append((img_num, raw_src))
+                if raw_chg is not None:
+                    prev_g = grouped_change_counts.get(key)
+                    grouped_change_counts[key] = raw_chg if prev_g is None else max(prev_g, raw_chg)
 
             if not grouped_rows:
                 log_and_print("   ⚠️ 구형 리스트 패키지에서 유효한 이미지 행을 찾지 못함", "warning")
@@ -544,7 +643,8 @@ def decode_and_save_to_db(msg_text: str):
 
                     normalized_pairs.sort(key=lambda x: int(x["num"]))
                     series_key = f"/{title}"
-                    img_count = _upsert_episode_record(
+                    chg_cnt = grouped_change_counts.get((ep_type, title, subtitle))
+                    updated, img_count = _upsert_episode_record(
                         con=con,
                         ep_type=ep_type,
                         series_key=series_key,
@@ -552,8 +652,13 @@ def decode_and_save_to_db(msg_text: str):
                         subtitle=subtitle,
                         images=normalized_pairs,
                         now_str=now_str,
+                        toon_img_change_count=chg_cnt,
                     )
-                    log_and_print(f"      ✨ [구형호환/{ep_type}] {title} > {subtitle} 저장 완료 ({img_count}장)")
+                    if updated:
+                        log_and_print(
+                            f"      ✨ [구형호환/{ep_type}] {title} > {subtitle} 저장 완료 "
+                            f"({img_count}장, chg={chg_cnt})"
+                        )
                 con.commit()
             return True
 
@@ -574,6 +679,13 @@ def decode_and_save_to_db(msg_text: str):
         part_no = int(episode_info.get("part") or 1)
         total_parts = int(episode_info.get("total_parts") or 1)
         part_images = episode_info.get("images") or []
+
+        raw_chg = (
+            episode_info.get("toon_img_change_count")
+            if "toon_img_change_count" in episode_info
+            else payload.get("toon_img_change_count")
+        )
+        incoming_change_count = _parse_change_count(raw_chg)
 
         if not title or not subtitle:
             log_and_print("   ❌ 필수 필드(title/subtitle) 누락으로 스킵", "warning")
@@ -611,6 +723,22 @@ def decode_and_save_to_db(msg_text: str):
                     now_str,
                 ),
             )
+
+            should_update, _, skip_reason = _should_update_episode(
+                con=con,
+                ep_type=ep_type,
+                series_key=series_key,
+                subtitle=subtitle,
+                incoming_change_count=incoming_change_count,
+            )
+            if not should_update:
+                con.execute(
+                    "DELETE FROM EPISODE_PARTS WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
+                    (ep_type, series_key, subtitle),
+                )
+                con.commit()
+                log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 수신 스킵 ({skip_reason})")
+                return True
 
             con.execute(
                 """
@@ -681,7 +809,7 @@ def decode_and_save_to_db(msg_text: str):
                 log_and_print(f"      ⚠️ [{ep_type}] {title} > {subtitle} 이미지 목록이 비어 있음", "warning")
                 return False
 
-            saved_count = _upsert_episode_record(
+            updated, saved_count = _upsert_episode_record(
                 con=con,
                 ep_type=ep_type,
                 series_key=series_key,
@@ -691,6 +819,7 @@ def decode_and_save_to_db(msg_text: str):
                 ep_url=ep_url,
                 site="WEB",
                 now_str=now_str,
+                toon_img_change_count=incoming_change_count,
             )
 
             con.execute(
@@ -699,10 +828,11 @@ def decode_and_save_to_db(msg_text: str):
             )
             con.commit()
 
-        log_and_print(
-            f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
-            f"({saved_count}/{total_img_count}장, {expected_total}파트)"
-        )
+        if updated:
+            log_and_print(
+                f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
+                f"({saved_count}/{total_img_count}장, {expected_total}파트, chg={incoming_change_count})"
+            )
         return True
 
     except Exception as e:
