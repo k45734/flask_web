@@ -36,6 +36,7 @@ LIST_DB = at[0] + '/data/db/webtoon_list.db'
 STATUS_DB = at[0] + '/data/db/webtoon_status.db'
 WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
+BOT_TOKEN_FILE = at[0] + '/data/bot_token.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
@@ -100,6 +101,74 @@ def log_and_print(msg, level="info"):
     elif level == "warning":
         logger.warning(msg)
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
+
+
+def load_bot_token_from_file(token_file: str = BOT_TOKEN_FILE) -> str:
+    """bot_token.json 파일에서 봇 토큰 문자열을 읽어옵니다."""
+    if not token_file or not os.path.exists(token_file):
+        return ""
+    try:
+        with open(token_file, 'r', encoding='utf-8') as f:
+            data = json.load(f)
+        if isinstance(data, str):
+            return data.strip()
+        if isinstance(data, dict):
+            for key in ("bot_token", "token", "TELEGRAM_TOKEN"):
+                val = data.get(key)
+                if val and str(val).strip():
+                    return str(val).strip()
+    except Exception as e:
+        logger.warning(f"봇 토큰 파일 로드 실패 ({token_file}): {e}")
+    return ""
+
+
+def save_bot_token_to_file(token: str, token_file: str = BOT_TOKEN_FILE) -> bool:
+    """봇 토큰을 bot_token.json 파일에 저장합니다."""
+    clean_token = str(token or "").strip()
+    if not clean_token:
+        return False
+    try:
+        parent_dir = os.path.dirname(token_file)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+        payload = {"bot_token": clean_token}
+        if os.path.exists(token_file):
+            try:
+                with open(token_file, 'r', encoding='utf-8') as f:
+                    existing = json.load(f)
+                if isinstance(existing, dict):
+                    existing["bot_token"] = clean_token
+                    payload = existing
+            except Exception:
+                pass
+        with open(token_file, 'w', encoding='utf-8') as f:
+            json.dump(payload, f, indent=4, ensure_ascii=False)
+        return True
+    except Exception as e:
+        logger.error(f"봇 토큰 파일 저장 실패 ({token_file}): {e}")
+        return False
+
+
+def sync_bot_token_between_file_and_db(token_file: str = BOT_TOKEN_FILE) -> str:
+    """
+    bot_token.json과 DB CONFIG('bot_token') 간 토큰을 동기화합니다.
+    - 파일에 토큰이 있으면 DB CONFIG에 반영(추가/갱신)합니다.
+    - 파일이 비어 있고 DB에 토큰이 있으면 파일에도 저장해 양쪽을 맞춥니다.
+    """
+    file_token = load_bot_token_from_file(token_file)
+    db_token = (get_config('bot_token') or "").strip()
+
+    if file_token:
+        if file_token != db_token:
+            set_config('bot_token', file_token)
+            log_and_print("🔑 bot_token.json 토큰을 DB CONFIG에 반영(추가/갱신)했습니다.")
+        return file_token
+
+    if db_token:
+        save_bot_token_to_file(db_token, token_file)
+        return db_token
+
+    return ""
 
 
 def compute_dhash_hex(image_path: str) -> str | None:
@@ -244,6 +313,12 @@ def get_status_db():
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("CREATE TABLE IF NOT EXISTS STATUS (TITLE TEXT, SUBTITLE TEXT, COMPLETE TEXT, PRIMARY KEY(TITLE, SUBTITLE))")
     con.execute("CREATE TABLE IF NOT EXISTS CONFIG (KEY TEXT PRIMARY KEY, VALUE TEXT)")
+    con.execute(
+        "CREATE TABLE IF NOT EXISTS TRAP_SKIP ("
+        "GBUN TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
+        "BLOCKED_CHG_COUNT INTEGER NOT NULL DEFAULT 0, UPDATED_AT TEXT, "
+        "PRIMARY KEY(GBUN, TITLE, SUBTITLE))"
+    )
     return con
 
 
@@ -516,9 +591,9 @@ def tel_send_message(dummy=None):
     """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신"""
     log_and_print("=== 텔레그램 데이터 동기화 엔진 가동 ===")
 
-    token = (get_config('bot_token')
+    token = sync_bot_token_between_file_and_db()
     if not token:
-        log_and_print("!!! [중단] 봇 토큰이 설정되지 않았습니다.", "error")
+        log_and_print("!!! [중단] 봇 토큰이 설정되지 않았습니다. (bot_token.json 또는 DB CONFIG 확인)", "error")
         return
 
     last_id = get_config('last_telegram_update_id')
@@ -907,6 +982,7 @@ def build_comic_info_xml(
 def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter: str | None):
     """
     미완료 회차를 TOON_IMG_CHANGE_COUNT 내림차순으로 정렬해 반환합니다.
+    트랩으로 보류된 회차는 TOON_IMG_CHANGE_COUNT가 증가하기 전까지 제외합니다.
     항목 형태: (series_key, raw_title, raw_sub, img_list, change_count)
     """
     con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
@@ -917,7 +993,9 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
         "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
         "FROM EPISODES e "
         "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
-        "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0"
+        "LEFT JOIN s_db.TRAP_SKIP t ON t.GBUN = e.EP_TYPE AND t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE "
+        "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
+        "AND (t.BLOCKED_CHG_COUNT IS NULL OR COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) > t.BLOCKED_CHG_COUNT)"
     )
     ep_params = [gbun]
     if title_filter:
@@ -962,11 +1040,14 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
 
     db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
     flat_query = (
-        f"SELECT a.TITLE, a.SUBTITLE FROM {db_table} a "
+        f"SELECT a.TITLE, a.SUBTITLE, COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT FROM {db_table} a "
         f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
-        f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0"
+        f"LEFT JOIN EPISODES e ON e.EP_TYPE = ? AND e.TITLE = a.TITLE AND e.SUBTITLE = a.SUBTITLE "
+        f"LEFT JOIN s_db.TRAP_SKIP t ON t.GBUN = ? AND t.TITLE = a.TITLE AND t.SUBTITLE = a.SUBTITLE "
+        f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0 "
+        f"AND (t.BLOCKED_CHG_COUNT IS NULL OR COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) > t.BLOCKED_CHG_COUNT)"
     )
-    flat_params = []
+    flat_params = [gbun, gbun]
     if title_filter:
         flat_query += " AND a.TITLE LIKE ?"
         flat_params.append(f"%{title_filter}%")
@@ -976,7 +1057,7 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
     flat_query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
 
     fallback_items = []
-    for t_title, t_sub in con_l.execute(flat_query, flat_params).fetchall():
+    for t_title, t_sub, raw_chg in con_l.execute(flat_query, flat_params).fetchall():
         if (t_title, t_sub) in seen_keys:
             continue
         chg_row = con_l.execute(
@@ -985,7 +1066,7 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
             (gbun, t_title, t_sub),
         ).fetchone()
         s_key = chg_row["SERIES_KEY"] if chg_row else f"/{t_title}"
-        chg_cnt = int(chg_row["CHG_CNT"] or 0) if chg_row else 0
+        chg_cnt = int(chg_row["CHG_CNT"] if chg_row else (raw_chg or 0))
 
         rows = con_l.execute(
             f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
@@ -1188,6 +1269,19 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                 ]
 
                 if not episode_complete_ready or failed_count > 0 or trap_count > 0 or len(actual_files) < tar_c:
+                    if trap_count > 0:
+                        with get_status_db() as con_t:
+                            con_t.execute(
+                                """
+                                INSERT INTO TRAP_SKIP (GBUN, TITLE, SUBTITLE, BLOCKED_CHG_COUNT, UPDATED_AT)
+                                VALUES (?, ?, ?, ?, ?)
+                                ON CONFLICT(GBUN, TITLE, SUBTITLE) DO UPDATE SET
+                                    BLOCKED_CHG_COUNT = MAX(TRAP_SKIP.BLOCKED_CHG_COUNT, EXCLUDED.BLOCKED_CHG_COUNT),
+                                    UPDATED_AT = EXCLUDED.UPDATED_AT
+                                """,
+                                (gbun, raw_title, raw_sub, int(chg_cnt or 0), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                            )
+                            con_t.commit()
                     log_and_print(
                         f"-> [{gbun}] {t_title} - {formatted_sub} [미완료 보류] "
                         f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}"
@@ -1340,7 +1434,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 def index():
     if not session.get('logFlag'):
         return redirect(url_for('main.index'))
-    bot_token = get_config('bot_token')
+    bot_token = sync_bot_token_between_file_and_db()
     chat_id = get_config('chat_id')
     return render_template('webtoon.html', gbun='adult', bot_token=bot_token, chat_id=chat_id)
 
@@ -1443,8 +1537,10 @@ def now_down():
 def start_sync_route():
     bot_token = request.args.get('bot_token')
     chat_id = request.args.get('chat_id')
-    if bot_token:
-        set_config('bot_token', bot_token)
+    if bot_token and bot_token.strip():
+        clean_token = bot_token.strip()
+        set_config('bot_token', clean_token)
+        save_bot_token_to_file(clean_token)
     if chat_id:
         set_config('chat_id', chat_id)
 
