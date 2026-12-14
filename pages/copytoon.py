@@ -37,7 +37,6 @@ STATUS_DB = at[0] + '/data/db/webtoon_status.db'
 WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
-DEFAULT_BOT_TOKEN = "6269604703:AAEe51EQPIUnZ14qFRLgXXHDbSrc5FkM8qo"
 
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
 TRAP_DHASH_HEXES: set[str] = {
@@ -517,7 +516,7 @@ def tel_send_message(dummy=None):
     """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신"""
     log_and_print("=== 텔레그램 데이터 동기화 엔진 가동 ===")
 
-    token = (get_config('bot_token') or DEFAULT_BOT_TOKEN).strip()
+    token = (get_config('bot_token')
     if not token:
         log_and_print("!!! [중단] 봇 토큰이 설정되지 않았습니다.", "error")
         return
@@ -1341,7 +1340,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 def index():
     if not session.get('logFlag'):
         return redirect(url_for('main.index'))
-    bot_token = get_config('bot_token') or DEFAULT_BOT_TOKEN
+    bot_token = get_config('bot_token')
     chat_id = get_config('chat_id')
     return render_template('webtoon.html', gbun='adult', bot_token=bot_token, chat_id=chat_id)
 
