@@ -322,6 +322,19 @@ def get_status_db():
     return con
 
 
+def _clear_trap_skip(ep_type: str, title: str, subtitle: str):
+    """회차가 갱신/수정될 때 TRAP_SKIP에서 해당 (GBUN, TITLE, SUBTITLE) 항목을 제거합니다."""
+    try:
+        with get_status_db() as con_t:
+            con_t.execute(
+                "DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ? AND SUBTITLE = ?",
+                (ep_type, title, subtitle),
+            )
+            con_t.commit()
+    except Exception as e:
+        logger.warning(f"TRAP_SKIP 삭제 실패 ({ep_type} / {title} / {subtitle}): {e}")
+
+
 def get_config(key):
     try:
         with get_status_db() as con:
@@ -422,6 +435,7 @@ def _upsert_episode_record(
 ) -> tuple[bool, int]:
     """
     DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
+    갱신된 회차는 TRAP_SKIP에서도 제거해 재다운로드 대상이 되게 합니다.
     반환: (updated, img_count)
     """
     should_update, existing_count, reason = _should_update_episode(
@@ -498,6 +512,7 @@ def _upsert_episode_record(
         ),
     )
     _sync_flat_rows(con, ep_type, title, subtitle, normalized_imgs)
+    _clear_trap_skip(ep_type, title, subtitle)
     return True, img_count
 
 
@@ -982,105 +997,115 @@ def build_comic_info_xml(
 def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter: str | None):
     """
     미완료 회차를 TOON_IMG_CHANGE_COUNT 내림차순으로 정렬해 반환합니다.
-    트랩으로 보류된 회차는 TOON_IMG_CHANGE_COUNT가 증가하기 전까지 제외합니다.
+    TRAP_SKIP에 등록된 (GBUN, TITLE, SUBTITLE)은 갱신 삭제되기 전까지 무조건 제외합니다.
     항목 형태: (series_key, raw_title, raw_sub, img_list, change_count)
     """
     con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
     tasks = []
 
-    ep_query = (
-        "SELECT e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT, "
-        "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
-        "FROM EPISODES e "
-        "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
-        "LEFT JOIN s_db.TRAP_SKIP t ON t.GBUN = e.EP_TYPE AND t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE "
-        "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
-        "AND (t.BLOCKED_CHG_COUNT IS NULL OR COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) > t.BLOCKED_CHG_COUNT)"
-    )
-    ep_params = [gbun]
-    if title_filter:
-        ep_query += " AND e.TITLE LIKE ?"
-        ep_params.append(f"%{title_filter}%")
-    if sub_filter:
-        ep_query += " AND e.SUBTITLE LIKE ?"
-        ep_params.append(f"%{sub_filter}%")
-    ep_query += " ORDER BY CHG_CNT DESC, e.TITLE ASC, e.SUBTITLE ASC"
+    try:
+        ep_query = (
+            "SELECT e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT, "
+            "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
+            "FROM EPISODES e "
+            "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
+            "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
+            "AND NOT EXISTS ("
+            "  SELECT 1 FROM s_db.TRAP_SKIP t "
+            "  WHERE t.GBUN = e.EP_TYPE AND t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE"
+            ")"
+        )
+        ep_params = [gbun]
+        if title_filter:
+            ep_query += " AND e.TITLE LIKE ?"
+            ep_params.append(f"%{title_filter}%")
+        if sub_filter:
+            ep_query += " AND e.SUBTITLE LIKE ?"
+            ep_params.append(f"%{sub_filter}%")
+        ep_query += " ORDER BY CHG_CNT DESC, e.TITLE ASC, e.SUBTITLE ASC"
 
-    ep_rows = con_l.execute(ep_query, ep_params).fetchall()
-    seen_keys = set()
+        ep_rows = con_l.execute(ep_query, ep_params).fetchall()
+        seen_keys = set()
 
-    for r in ep_rows:
-        s_key = r["SERIES_KEY"]
-        raw_title = r["TITLE"]
-        raw_sub = r["SUBTITLE"]
-        chg_cnt = int(r["CHG_CNT"] or 0)
-        seen_keys.add((raw_title, raw_sub))
+        for r in ep_rows:
+            s_key = r["SERIES_KEY"]
+            raw_title = r["TITLE"]
+            raw_sub = r["SUBTITLE"]
+            chg_cnt = int(r["CHG_CNT"] or 0)
+            seen_keys.add((raw_title, raw_sub))
 
-        try:
-            parsed_imgs = json.loads(r["IMAGES_JSON"]) if r["IMAGES_JSON"] else []
-        except Exception:
-            parsed_imgs = []
+            try:
+                parsed_imgs = json.loads(r["IMAGES_JSON"]) if r["IMAGES_JSON"] else []
+            except Exception:
+                parsed_imgs = []
 
-        img_list = []
-        for idx, item in enumerate(parsed_imgs, start=1):
-            if isinstance(item, dict):
-                src = str(item.get("src") or "").strip()
-                raw_num = str(item.get("num") if item.get("num") is not None else idx).strip()
-            else:
-                src = str(item or "").strip()
-                raw_num = str(idx)
-            if not src:
+            img_list = []
+            for idx, item in enumerate(parsed_imgs, start=1):
+                if isinstance(item, dict):
+                    src = str(item.get("src") or "").strip()
+                    raw_num = str(item.get("num") if item.get("num") is not None else idx).strip()
+                else:
+                    src = str(item or "").strip()
+                    raw_num = str(idx)
+                if not src:
+                    continue
+                m_num = re.search(r"(\d+)", raw_num)
+                num_int = int(m_num.group(1)) if m_num else idx
+                img_list.append((src, num_int))
+
+            if img_list:
+                tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt))
+
+        db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
+        flat_query = (
+            f"SELECT a.TITLE, a.SUBTITLE, COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT FROM {db_table} a "
+            f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
+            f"LEFT JOIN EPISODES e ON e.EP_TYPE = ? AND e.TITLE = a.TITLE AND e.SUBTITLE = a.SUBTITLE "
+            f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0 "
+            f"AND NOT EXISTS ("
+            f"  SELECT 1 FROM s_db.TRAP_SKIP t "
+            f"  WHERE t.GBUN = ? AND t.TITLE = a.TITLE AND t.SUBTITLE = a.SUBTITLE"
+            f")"
+        )
+        flat_params = [gbun, gbun]
+        if title_filter:
+            flat_query += " AND a.TITLE LIKE ?"
+            flat_params.append(f"%{title_filter}%")
+        if sub_filter:
+            flat_query += " AND a.SUBTITLE LIKE ?"
+            flat_params.append(f"%{sub_filter}%")
+        flat_query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
+
+        fallback_items = []
+        for t_title, t_sub, raw_chg in con_l.execute(flat_query, flat_params).fetchall():
+            if (t_title, t_sub) in seen_keys:
                 continue
-            m_num = re.search(r"(\d+)", raw_num)
-            num_int = int(m_num.group(1)) if m_num else idx
-            img_list.append((src, num_int))
+            chg_row = con_l.execute(
+                "SELECT SERIES_KEY, COALESCE(TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
+                "FROM EPISODES WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ? LIMIT 1",
+                (gbun, t_title, t_sub),
+            ).fetchone()
+            s_key = chg_row["SERIES_KEY"] if chg_row else f"/{t_title}"
+            chg_cnt = int(chg_row["CHG_CNT"] if chg_row else (raw_chg or 0))
 
-        if img_list:
-            tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt))
+            rows = con_l.execute(
+                f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
+                f"WHERE TITLE=? AND SUBTITLE=? ORDER BY WEBTOON_IMAGE_NUMBER ASC",
+                (t_title, t_sub),
+            ).fetchall()
+            img_list = [(str(r[0]).strip(), int(r[1])) for r in rows if r[0]]
+            if img_list:
+                fallback_items.append((s_key, t_title, t_sub, img_list, chg_cnt))
 
-    db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
-    flat_query = (
-        f"SELECT a.TITLE, a.SUBTITLE, COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT FROM {db_table} a "
-        f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
-        f"LEFT JOIN EPISODES e ON e.EP_TYPE = ? AND e.TITLE = a.TITLE AND e.SUBTITLE = a.SUBTITLE "
-        f"LEFT JOIN s_db.TRAP_SKIP t ON t.GBUN = ? AND t.TITLE = a.TITLE AND t.SUBTITLE = a.SUBTITLE "
-        f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0 "
-        f"AND (t.BLOCKED_CHG_COUNT IS NULL OR COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) > t.BLOCKED_CHG_COUNT)"
-    )
-    flat_params = [gbun, gbun]
-    if title_filter:
-        flat_query += " AND a.TITLE LIKE ?"
-        flat_params.append(f"%{title_filter}%")
-    if sub_filter:
-        flat_query += " AND a.SUBTITLE LIKE ?"
-        flat_params.append(f"%{sub_filter}%")
-    flat_query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
-
-    fallback_items = []
-    for t_title, t_sub, raw_chg in con_l.execute(flat_query, flat_params).fetchall():
-        if (t_title, t_sub) in seen_keys:
-            continue
-        chg_row = con_l.execute(
-            "SELECT SERIES_KEY, COALESCE(TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
-            "FROM EPISODES WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ? LIMIT 1",
-            (gbun, t_title, t_sub),
-        ).fetchone()
-        s_key = chg_row["SERIES_KEY"] if chg_row else f"/{t_title}"
-        chg_cnt = int(chg_row["CHG_CNT"] if chg_row else (raw_chg or 0))
-
-        rows = con_l.execute(
-            f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
-            f"WHERE TITLE=? AND SUBTITLE=? ORDER BY WEBTOON_IMAGE_NUMBER ASC",
-            (t_title, t_sub),
-        ).fetchall()
-        img_list = [(str(r[0]).strip(), int(r[1])) for r in rows if r[0]]
-        if img_list:
-            fallback_items.append((s_key, t_title, t_sub, img_list, chg_cnt))
-
-    fallback_items.sort(key=lambda x: (-x[4], x[1], x[2]))
-    tasks.extend(fallback_items)
-    tasks.sort(key=lambda x: (-x[4], x[1], x[2]))
-    return tasks
+        fallback_items.sort(key=lambda x: (-x[4], x[1], x[2]))
+        tasks.extend(fallback_items)
+        tasks.sort(key=lambda x: (-x[4], x[1], x[2]))
+        return tasks
+    finally:
+        try:
+            con_l.execute("DETACH DATABASE s_db")
+        except Exception:
+            pass
 
 
 def _fetch_next_download_task(
@@ -1500,7 +1525,10 @@ def alim_list():
                         (gbun,),
                     ).fetchall()
                 finally:
-                    con.execute("DETACH DATABASE s_db")
+                    try:
+                        con.execute("DETACH DATABASE s_db")
+                    except Exception:
+                        pass
 
             completed_cnt = 0
             failed_cnt = 0
