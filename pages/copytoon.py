@@ -1476,49 +1476,101 @@ def index_list():
 @webtoon.route('/alim_list')
 def alim_list():
     try:
-        def get_db_data(table_name):
+        def get_db_data(table_name, gbun):
             with get_list_db() as con:
-                summary_query = f"""
-                    SELECT
-                        SUM(CASE WHEN is_complete = 1 THEN 1 ELSE 0 END) as COMPLETE,
-                        SUM(CASE WHEN is_complete = 0 THEN 1 ELSE 0 END) as INCOMPLETE,
-                        COUNT(*) as TOTAL
-                    FROM (
-                        SELECT CASE WHEN COUNT(*) >= TOTAL_COUNT AND TOTAL_COUNT > 0 THEN 1 ELSE 0 END as is_complete
-                        FROM {table_name} GROUP BY TITLE, SUBTITLE
-                    )
-                """
-                summary = con.execute(summary_query).fetchone()
+                con.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
+                try:
+                    rows = con.execute(
+                        f"""
+                        SELECT
+                            a.TITLE AS TITLE,
+                            a.SUBTITLE AS SUBTITLE,
+                            COALESCE(MAX(a.TOTAL_COUNT), 0) AS TOTAL_COUNT,
+                            COUNT(DISTINCT a.WEBTOON_IMAGE_NUMBER) AS CURRENT_COUNT,
+                            CASE WHEN s.COMPLETE = 'True' THEN 1 ELSE 0 END AS IS_DONE,
+                            CASE WHEN t.SUBTITLE IS NOT NULL THEN 1 ELSE 0 END AS IS_TRAP
+                        FROM {table_name} a
+                        LEFT JOIN s_db.STATUS s
+                            ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE
+                        LEFT JOIN s_db.TRAP_SKIP t
+                            ON t.GBUN = ? AND t.TITLE = a.TITLE AND t.SUBTITLE = a.SUBTITLE
+                        GROUP BY a.TITLE, a.SUBTITLE
+                        ORDER BY a.TITLE ASC, a.SUBTITLE DESC
+                        """,
+                        (gbun,),
+                    ).fetchall()
+                finally:
+                    con.execute("DETACH DATABASE s_db")
 
-                list_query = f"""
-                    SELECT TITLE, SUBTITLE, TOTAL_COUNT, COUNT(*) as CURRENT_COUNT
-                    FROM {table_name}
-                    GROUP BY TITLE, SUBTITLE
-                    HAVING COUNT(*) < TOTAL_COUNT AND TOTAL_COUNT > 0
-                    ORDER BY TITLE ASC, SUBTITLE DESC;
-                """
-                details = con.execute(list_query).fetchall()
+            completed_cnt = 0
+            failed_cnt = 0
+            details = []
 
-                return summary, details
+            for r in rows:
+                is_done = int(r["IS_DONE"] or 0) == 1
+                is_trap = int(r["IS_TRAP"] or 0) == 1
+                cur_cnt = int(r["CURRENT_COUNT"] or 0)
+                tot_cnt = int(r["TOTAL_COUNT"] or 0)
 
-        adult_sum, adult_list = get_db_data('TOON')
-        normal_sum, normal_list = get_db_data('TOON_NORMAL')
+                if is_done:
+                    completed_cnt += 1
+                else:
+                    failed_cnt += 1
+                    status_label = "트랩 실패/보류" if is_trap else "미완료/실패"
+                    details.append({
+                        "TITLE": r["TITLE"],
+                        "SUBTITLE": r["SUBTITLE"],
+                        "TOTAL_COUNT": tot_cnt,
+                        "CURRENT_COUNT": cur_cnt,
+                        "STATUS_LABEL": status_label,
+                    })
 
-        return render_template('webtoon_alim_list.html',
-                               adult=adult_sum, adult_list=adult_list,
-                               normal=normal_sum, normal_list=normal_list)
+            summary = {
+                "FAILED": failed_cnt,
+                "COMPLETED": completed_cnt,
+                "TOTAL": len(rows),
+            }
+            return summary, details
+
+        adult_sum, adult_list = get_db_data('TOON', 'adult')
+        normal_sum, normal_list = get_db_data('TOON_NORMAL', 'normal')
+
+        return render_template(
+            'webtoon_alim_list.html',
+            adult=adult_sum,
+            adult_list=adult_list,
+            normal=normal_sum,
+            normal_list=normal_list,
+        )
     except Exception as e:
-        logger.error(f"현황판 로드 에러: {e}")
+        logger.error(f"다운로드 현황판 로드 에러: {e}")
         return render_template('webtoon_alim_list.html', adult=None, normal=None)
 
 
+@webtoon.route('/db_redownload_reset')
+def db_redownload_reset():
+    with get_status_db() as con:
+        con.execute("DELETE FROM STATUS")
+        con.commit()
+    try:
+        with get_list_db() as con_l:
+            con_l.execute("UPDATE EPISODES SET COMPLETE = 'False'")
+            con_l.commit()
+    except Exception as e:
+        logger.warning(f"EPISODES COMPLETE 초기화 중 경고: {e}")
+    return "<script>alert('재다운로드 상태 리셋 완료'); history.back();</script>"
+
+
+@webtoon.route('/db_list_reset')
 @webtoon.route('db_list_reset')
 def db_list_reset():
     with get_status_db() as con:
-        con.execute("DELETE FROM STATUS")
-        con.execute("UPDATE CONFIG SET VALUE='0' WHERE KEY='last_telegram_update_id'")
+        con.execute(
+            "INSERT INTO CONFIG (KEY, VALUE) VALUES ('last_telegram_update_id', '0') "
+            "ON CONFLICT(KEY) DO UPDATE SET VALUE = '0'"
+        )
         con.commit()
-    return "<script>alert('리셋 완료'); history.back();</script>"
+    return "<script>alert('수집 ID 리셋 완료'); history.back();</script>"
 
 
 @webtoon.route('db_vacuum')

@@ -3,7 +3,7 @@
 <div class="container mt-4">
     <div class="text-center mb-5">
         <h2 class="fw-bold" style="color: #2c3e50;">📊 웹툰 서버 다운로드 현황</h2>
-        <p class="text-muted">상단은 전체 요약, 하단 리스트는 완료된 목록만 표시합니다.</p>
+        <p class="text-muted">상단은 다운로드 완료 및 실패 요약, 하단은 미완료/실패 회차 리스트를 표시합니다.</p>
     </div>
 
     <div class="row">
@@ -16,16 +16,16 @@
                     <table class="table table-hover mb-0 text-center">
                         <thead class="table-light">
                             <tr>
-                                <th class="py-3">미완료</th>
-                                <th class="py-3 text-primary">수집완료</th>
+                                <th class="py-3 text-danger">실패</th>
+                                <th class="py-3 text-primary">다운로드 완료</th>
                                 <th class="py-3 fw-bold">총 갯수</th>
                             </tr>
                         </thead>
                         <tbody>
                             {% if adult %}
                             <tr>
-                                <td class="py-4 text-danger font-monospace">{{ adult['INCOMPLETE'] }}</td>
-                                <td class="py-4 text-primary font-monospace">{{ adult['COMPLETE'] }}</td>
+                                <td class="py-4 text-danger font-monospace">{{ adult['FAILED'] if adult['FAILED'] is defined else adult['INCOMPLETE'] }}</td>
+                                <td class="py-4 text-primary font-monospace">{{ adult['COMPLETED'] if adult['COMPLETED'] is defined else adult['COMPLETE'] }}</td>
                                 <td class="py-4 fw-bold font-monospace">{{ adult['TOTAL'] }}</td>
                             </tr>
                             {% endif %}
@@ -44,16 +44,16 @@
                     <table class="table table-hover mb-0 text-center">
                         <thead class="table-light">
                             <tr>
-                                <th class="py-3">미완료</th>
-                                <th class="py-3 text-primary">수집완료</th>
+                                <th class="py-3 text-danger">실패</th>
+                                <th class="py-3 text-primary">다운로드 완료</th>
                                 <th class="py-3 fw-bold">총 갯수</th>
                             </tr>
                         </thead>
                         <tbody>
                             {% if normal %}
                             <tr>
-                                <td class="py-4 text-danger font-monospace">{{ normal['INCOMPLETE'] }}</td>
-                                <td class="py-4 text-primary font-monospace">{{ normal['COMPLETE'] }}</td>
+                                <td class="py-4 text-danger font-monospace">{{ normal['FAILED'] if normal['FAILED'] is defined else normal['INCOMPLETE'] }}</td>
+                                <td class="py-4 text-primary font-monospace">{{ normal['COMPLETED'] if normal['COMPLETED'] is defined else normal['COMPLETE'] }}</td>
                                 <td class="py-4 fw-bold font-monospace">{{ normal['TOTAL'] }}</td>
                             </tr>
                             {% endif %}
@@ -68,10 +68,10 @@
         <div class="card-header bg-white">
             <ul class="nav nav-tabs card-header-tabs" id="statusTab" role="tablist">
                 <li class="nav-item">
-                    <button class="nav-link active fw-bold text-danger" data-bs-toggle="tab" data-bs-target="#tab-adult" type="button">🔞 성인 미완료 리스트</button>
+                    <button class="nav-link active fw-bold text-danger" data-bs-toggle="tab" data-bs-target="#tab-adult" type="button">🔞 성인 실패/미완료 리스트</button>
                 </li>
                 <li class="nav-item">
-                    <button class="nav-link fw-bold text-success" data-bs-toggle="tab" data-bs-target="#tab-normal" type="button">😊 일반 미완료 리스트</button>
+                    <button class="nav-link fw-bold text-success" data-bs-toggle="tab" data-bs-target="#tab-normal" type="button">😊 일반 실패/미완료 리스트</button>
                 </li>
             </ul>
         </div>
@@ -83,6 +83,7 @@
                             <tr>
                                 <th>제목</th>
                                 <th>부제목</th>
+                                <th class="text-center">상태</th>
                                 <th class="text-center">이미지 수</th>
                             </tr>
                         </thead>
@@ -91,10 +92,13 @@
                             <tr>
                                 <td class="fw-bold">{{ item['TITLE'] }}</td>
                                 <td>{{ item['SUBTITLE'] }}</td>
-                                <td class="text-center"><span class="badge bg-primary">{{ item['CURRENT_COUNT'] }}장 완독 가능</span></td>
+                                <td class="text-center">
+                                    <span class="badge bg-danger">{{ item['STATUS_LABEL'] if item['STATUS_LABEL'] is defined else '실패/미완료' }}</span>
+                                </td>
+                                <td class="text-center"><span class="badge bg-primary">{{ item['CURRENT_COUNT'] }}장</span></td>
                             </tr>
                             {% else %}
-                            <tr><td colspan="3" class="py-4 text-center text-muted">수집 완료된 데이터가 없습니다.</td></tr>
+                            <tr><td colspan="4" class="py-4 text-center text-muted">실패/미완료 데이터가 없습니다.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
@@ -108,6 +112,7 @@
                             <tr>
                                 <th>제목</th>
                                 <th>부제목</th>
+                                <th class="text-center">상태</th>
                                 <th class="text-center">이미지 수</th>
                             </tr>
                         </thead>
@@ -116,10 +121,13 @@
                             <tr>
                                 <td class="fw-bold">{{ item['TITLE'] }}</td>
                                 <td>{{ item['SUBTITLE'] }}</td>
-                                <td class="text-center"><span class="badge bg-success">{{ item['CURRENT_COUNT'] }}장 완독 가능</span></td>
+                                <td class="text-center">
+                                    <span class="badge bg-danger">{{ item['STATUS_LABEL'] if item['STATUS_LABEL'] is defined else '실패/미완료' }}</span>
+                                </td>
+                                <td class="text-center"><span class="badge bg-success">{{ item['CURRENT_COUNT'] }}장</span></td>
                             </tr>
                             {% else %}
-                            <tr><td colspan="3" class="py-4 text-center text-muted">수집 완료된 데이터가 없습니다.</td></tr>
+                            <tr><td colspan="4" class="py-4 text-center text-muted">실패/미완료 데이터가 없습니다.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>

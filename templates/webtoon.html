@@ -70,9 +70,10 @@
                         <input type="submit" value="🧹 DB 용량 최적화" onclick="return confirmVacuum(this.form);" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd; background-color: #fff;">
                         
                         <input type="submit" value="📁 웹툰 목록 관리" onclick="this.form.action='index_list';" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd;">
-                        <input type="submit" value="📊 수집 현황 보기" onclick="this.form.action='alim_list';" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd;">
+                        <input type="submit" value="📊 다운로드 현황 보기" onclick="this.form.action='alim_list';" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd;">
 
-                        <input type="submit" value="⚠️ 수집 ID 및 상태 리셋" onclick="return confirmReset(this.form);" style="grid-column: span 2; padding:10px; color:#d32f2f; font-weight:bold; border:1px solid #d32f2f; background:none; cursor:pointer; border-radius:5px; margin-top:5px;">
+                        <input type="button" value="🔄 재다운로드 리셋" onclick="confirmRedownloadReset(this.form);" style="padding:10px; color:#e65100; font-weight:bold; border:1px solid #e65100; background:#fff8e1; cursor:pointer; border-radius:5px; margin-top:5px;">
+                        <input type="button" value="🆔 수집 ID 리셋" onclick="confirmIdReset(this.form);" style="padding:10px; color:#d32f2f; font-weight:bold; border:1px solid #d32f2f; background:none; cursor:pointer; border-radius:5px; margin-top:5px;">
                     </div>
                 </td>
             </tr>
@@ -137,13 +138,20 @@ function confirmVacuum(form) {
     return false;
 }
 
-// 3. 수집 ID 및 상태 리셋 확인
-function confirmReset(form) {
-    if (confirm("텔레그램 수집 번호와 다운로드 기록을 초기화할까요?\n(주의: 수집 중인 상태가 모두 초기화됩니다.)")) {
-        form.action = 'db_list_reset';
-        return true;
+// 3-A. 재다운로드 상태 리셋 확인
+function confirmRedownloadReset(form) {
+    if (confirm("완료된 다운로드 기록을 초기화하여 재다운로드 가능 상태로 만들까요?\n(텔레그램 수집 ID는 유지됩니다.)")) {
+        form.action = 'db_redownload_reset';
+        form.submit();
     }
-    return false;
+}
+
+// 3-B. 텔레그램 수집 ID 리셋 확인
+function confirmIdReset(form) {
+    if (confirm("텔레그램 수집 ID(last_telegram_update_id)를 0으로 초기화할까요?\n(기존 다운로드 완료 기록은 유지됩니다.)")) {
+        form.action = 'db_list_reset';
+        form.submit();
+    }
 }
 </script>
 {% endblock %}
