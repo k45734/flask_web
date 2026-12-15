@@ -103,6 +103,25 @@ def log_and_print(msg, level="info"):
     print(f"[{datetime.now().strftime('%H:%M:%S')}] {msg}")
 
 
+def get_today_wt_day(sunday_is_zero: bool = True) -> int:
+    """오늘 요일에 해당하는 wt_day 번호를 반환합니다. (기본: 일=0, 월=1, ..., 토=6)"""
+    wd = datetime.now().weekday()
+    if sunday_is_zero:
+        return (wd + 1) % 7
+    return wd
+
+
+def _parse_wt_day(raw_val) -> int | None:
+    """wt_day 값을 0~6 범위의 정수로 파싱합니다. 없거나 유효하지 않으면 None을 반환합니다."""
+    if raw_val is None or raw_val == "" or isinstance(raw_val, bool):
+        return None
+    try:
+        day_int = int(raw_val)
+        return day_int if 0 <= day_int <= 6 else None
+    except (ValueError, TypeError):
+        return None
+
+
 def load_bot_token_from_file(token_file: str = BOT_TOKEN_FILE) -> str:
     """bot_token.json 파일에서 봇 토큰 문자열을 읽어옵니다."""
     if not token_file or not os.path.exists(token_file):
@@ -269,6 +288,8 @@ def _ensure_episode_columns(con):
     }
     if "TOON_IMG_CHANGE_COUNT" not in cols:
         con.execute("ALTER TABLE EPISODES ADD COLUMN TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0")
+    if "WT_DAY" not in cols:
+        con.execute("ALTER TABLE EPISODES ADD COLUMN WT_DAY INTEGER")
 
 
 def get_list_db():
@@ -286,7 +307,7 @@ def get_list_db():
         "CREATE TABLE IF NOT EXISTS EPISODES ("
         "EP_TYPE TEXT NOT NULL, SERIES_KEY TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
         "SITE TEXT DEFAULT 'WEB', EP_URL TEXT, IMAGES_JSON TEXT, IMG_COUNT INTEGER DEFAULT 0, "
-        "TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0, COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
+        "TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0, WT_DAY INTEGER, COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
         "PRIMARY KEY (EP_TYPE, SERIES_KEY, SUBTITLE))"
     )
     _ensure_episode_columns(con)
@@ -369,17 +390,19 @@ def _should_update_episode(
     series_key: str,
     subtitle: str,
     incoming_change_count: int | None,
+    incoming_wt_day: int | None = None,
 ) -> tuple[bool, int | None, str]:
     """
-    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT와 비교해 갱신 여부를 판단합니다.
+    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT 및 WT_DAY와 비교해 갱신 여부를 판단합니다.
     - 기존 행이 없으면 갱신 (True)
     - 수신 값에 toon_img_change_count가 없으면(None) 갱신 (True)
     - 수신 값이 기존 값보다 높으면 갱신 (True)
-    - 수신 값이 기존 값보다 낮거나 같으면 스킵 (False)
+    - WT_DAY 값이 기존과 다르면 갱신 (True)
+    - 그 외(변경 카운트 미증가 및 WT_DAY 동일)면 스킵 (False)
     반환: (should_update, existing_change_count, reason)
     """
     row = con.execute(
-        "SELECT TOON_IMG_CHANGE_COUNT FROM EPISODES WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
+        "SELECT TOON_IMG_CHANGE_COUNT, WT_DAY FROM EPISODES WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
         (ep_type, series_key, subtitle),
     ).fetchone()
 
@@ -390,11 +413,16 @@ def _should_update_episode(
     if existing_count is None:
         existing_count = 0
 
+    existing_wt_day = _parse_wt_day(row["WT_DAY"])
+
     if incoming_change_count is None:
         return True, existing_count, "변경 카운트 필드 없음(기존 호환 갱신)"
 
     if incoming_change_count > existing_count:
         return True, existing_count, f"변경 카운트 증가 ({existing_count} -> {incoming_change_count})"
+
+    if incoming_wt_day is not None and existing_wt_day != incoming_wt_day:
+        return True, existing_count, f"요일 변경 ({existing_wt_day} -> {incoming_wt_day})"
 
     return False, existing_count, f"변경 카운트 미증가 ({existing_count} >= {incoming_change_count})"
 
@@ -432,18 +460,25 @@ def _upsert_episode_record(
     site: str = "WEB",
     now_str: str | None = None,
     toon_img_change_count: int | None = None,
+    wt_day: int | None = None,
 ) -> tuple[bool, int]:
     """
     DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
-    갱신된 회차는 TRAP_SKIP에서도 제거해 재다운로드 대상이 되게 합니다.
+    wt_day가 없으면 저장하지 않으며, 갱신된 회차는 TRAP_SKIP에서도 제거해 재다운로드 대상이 되게 합니다.
     반환: (updated, img_count)
     """
+    parsed_day = _parse_wt_day(wt_day)
+    if parsed_day is None:
+        log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 저장 스킵 (wt_day 없음)")
+        return False, 0
+
     should_update, existing_count, reason = _should_update_episode(
         con=con,
         ep_type=ep_type,
         series_key=series_key,
         subtitle=subtitle,
         incoming_change_count=toon_img_change_count,
+        incoming_wt_day=parsed_day,
     )
     if not should_update:
         log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 업데이트 스킵 ({reason})")
@@ -485,9 +520,9 @@ def _upsert_episode_record(
         """
         INSERT INTO EPISODES (
             EP_TYPE, SERIES_KEY, TITLE, SUBTITLE, SITE, EP_URL,
-            IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, COMPLETE, UPDATED_AT
+            IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, WT_DAY, COMPLETE, UPDATED_AT
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
         ON CONFLICT(EP_TYPE, SERIES_KEY, SUBTITLE) DO UPDATE SET
             TITLE = EXCLUDED.TITLE,
             SITE = COALESCE(EXCLUDED.SITE, EPISODES.SITE),
@@ -495,6 +530,11 @@ def _upsert_episode_record(
             IMAGES_JSON = EXCLUDED.IMAGES_JSON,
             IMG_COUNT = EXCLUDED.IMG_COUNT,
             TOON_IMG_CHANGE_COUNT = EXCLUDED.TOON_IMG_CHANGE_COUNT,
+            WT_DAY = CASE
+                WHEN EXCLUDED.WT_DAY IS NOT NULL AND (EPISODES.WT_DAY IS NULL OR EPISODES.WT_DAY != EXCLUDED.WT_DAY)
+                THEN EXCLUDED.WT_DAY
+                ELSE EPISODES.WT_DAY
+            END,
             COMPLETE = 'False',
             UPDATED_AT = EXCLUDED.UPDATED_AT
         """,
@@ -508,6 +548,7 @@ def _upsert_episode_record(
             images_json,
             img_count,
             effective_change_count,
+            parsed_day,
             ts,
         ),
     )
@@ -667,90 +708,16 @@ def tel_send_message(dummy=None):
 def decode_and_save_to_db(msg_text: str):
     """
     DATA_Z 페이로드를 해독해 EPISODES(JSON) 및 SERIES_META에 저장합니다.
-    - 신형 dict 포맷: {"type": ..., "series": {...}, "episode": {...}}
-    - 구형 list 포맷도 호환 처리합니다.
+    - 반드시 유효한 wt_day(0~6)가 포함된 신형 dict 포맷만 처리하며,
+      wt_day가 없는 구형 DATA_Z 패키지는 처리하지 않고 스킵합니다.
     """
     try:
         payload = decode_data_z_message(msg_text)
         now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
         if isinstance(payload, list):
-            if not payload:
-                log_and_print("   ⚠️ 빈 리스트 DATA_Z 패키지 스킵", "warning")
-                return False
-
-            rows_data = [payload] if not isinstance(payload[0], (list, dict)) else payload
-            grouped_rows = {}
-            grouped_change_counts = {}
-
-            for item in rows_data:
-                if isinstance(item, dict):
-                    ep_type = str(item.get("type") or item.get("gbun") or "normal").strip().lower()
-                    title = str(item.get("title") or item.get("TITLE") or "").strip()
-                    subtitle = format_subtitle(str(item.get("subtitle") or item.get("SUBTITLE") or "").strip())
-                    raw_src = str(item.get("src") or item.get("url") or item.get("WEBTOON_IMAGE") or "").strip()
-                    raw_num = item.get("num") or item.get("WEBTOON_IMAGE_NUMBER") or 0
-                    raw_chg = _parse_change_count(
-                        item.get("toon_img_change_count")
-                        if "toon_img_change_count" in item
-                        else item.get("TOON_IMG_CHANGE_COUNT")
-                    )
-                elif isinstance(item, (list, tuple)) and len(item) >= 4:
-                    ep_type = str(item[0] or "normal").strip().lower()
-                    title = str(item[1] or "").strip()
-                    subtitle = format_subtitle(str(item[2] or "").strip())
-                    raw_src = str(item[3] or "").strip()
-                    raw_num = item[4] if len(item) >= 5 else 0
-                    raw_chg = _parse_change_count(item[5]) if len(item) >= 6 else None
-                else:
-                    continue
-
-                if not title or not subtitle or not raw_src:
-                    continue
-
-                m_num = re.search(r"(\d+)", str(raw_num or ""))
-                img_num = int(m_num.group(1)) if m_num else 0
-                key = (ep_type, title, subtitle)
-                grouped_rows.setdefault(key, []).append((img_num, raw_src))
-                if raw_chg is not None:
-                    prev_g = grouped_change_counts.get(key)
-                    grouped_change_counts[key] = raw_chg if prev_g is None else max(prev_g, raw_chg)
-
-            if not grouped_rows:
-                log_and_print("   ⚠️ 구형 리스트 패키지에서 유효한 이미지 행을 찾지 못함", "warning")
-                return False
-
-            with get_list_db() as con:
-                for (ep_type, title, subtitle), img_pairs in grouped_rows.items():
-                    normalized_pairs = []
-                    seen_nums = set()
-                    for idx_p, (inum, src) in enumerate(img_pairs, start=1):
-                        final_num = inum if inum > 0 else idx_p
-                        if final_num in seen_nums:
-                            continue
-                        seen_nums.add(final_num)
-                        normalized_pairs.append({"num": f"{final_num:03d}", "src": src})
-
-                    normalized_pairs.sort(key=lambda x: int(x["num"]))
-                    series_key = f"/{title}"
-                    chg_cnt = grouped_change_counts.get((ep_type, title, subtitle))
-                    updated, img_count = _upsert_episode_record(
-                        con=con,
-                        ep_type=ep_type,
-                        series_key=series_key,
-                        title=title,
-                        subtitle=subtitle,
-                        images=normalized_pairs,
-                        now_str=now_str,
-                        toon_img_change_count=chg_cnt,
-                    )
-                    if updated:
-                        log_and_print(
-                            f"      ✨ [구형호환/{ep_type}] {title} > {subtitle} 저장 완료 "
-                            f"({img_count}장, chg={chg_cnt})"
-                        )
-                con.commit()
-            return True
+            log_and_print("   ⏭️ 구형(list) DATA_Z 패키지는 wt_day가 없어 처리하지 않고 스킵합니다.")
+            return False
 
         if not isinstance(payload, dict):
             log_and_print(f"   ❌ 지원하지 않는 DATA_Z 타입: {type(payload).__name__}", "warning")
@@ -761,6 +728,19 @@ def decode_and_save_to_db(msg_text: str):
 
         series_info = payload.get("series") or {}
         episode_info = payload.get("episode") or {}
+
+        raw_wt_day = (
+            episode_info.get("wt_day")
+            if "wt_day" in episode_info
+            else payload.get("wt_day")
+        )
+        incoming_wt_day = _parse_wt_day(raw_wt_day)
+        if incoming_wt_day is None:
+            log_and_print(
+                f"   ⏭️ [{ep_type}] {series_info.get('title', 'unknown')} > "
+                f"{episode_info.get('subtitle', 'unknown')} 스킵 (wt_day 없음)"
+            )
+            return False
 
         title = str(series_info.get("title") or "").strip()
         series_key = str(series_info.get("series_key") or series_info.get("canonical_url") or f"/{title}").strip()
@@ -820,6 +800,7 @@ def decode_and_save_to_db(msg_text: str):
                 series_key=series_key,
                 subtitle=subtitle,
                 incoming_change_count=incoming_change_count,
+                incoming_wt_day=incoming_wt_day,
             )
             if not should_update:
                 con.execute(
@@ -871,7 +852,7 @@ def decode_and_save_to_db(msg_text: str):
                 con.commit()
                 log_and_print(
                     f"      ⏳ [{ep_type}] {title} > {subtitle} 파트 수신 중 "
-                    f"({len(received_part_nums)}/{expected_total})"
+                    f"({len(received_part_nums)}/{expected_total}, wt_day={incoming_wt_day})"
                 )
                 return True
 
@@ -910,6 +891,7 @@ def decode_and_save_to_db(msg_text: str):
                 site="WEB",
                 now_str=now_str,
                 toon_img_change_count=incoming_change_count,
+                wt_day=incoming_wt_day,
             )
 
             con.execute(
@@ -921,7 +903,7 @@ def decode_and_save_to_db(msg_text: str):
         if updated:
             log_and_print(
                 f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
-                f"({saved_count}/{total_img_count}장, {expected_total}파트, chg={incoming_change_count})"
+                f"({saved_count}/{total_img_count}장, {expected_total}파트, wt_day={incoming_wt_day}, chg={incoming_change_count})"
             )
         return True
 
@@ -994,28 +976,41 @@ def build_comic_info_xml(
     return tostring(root, encoding="utf-8", xml_declaration=True)
 
 
-def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter: str | None):
+def _load_download_tasks(
+    con_l,
+    gbun: str,
+    title_filter: str | None,
+    sub_filter: str | None,
+    today_only: bool = True,
+):
     """
     미완료 회차를 TOON_IMG_CHANGE_COUNT 내림차순으로 정렬해 반환합니다.
-    TRAP_SKIP에 등록된 (GBUN, TITLE, SUBTITLE)은 갱신 삭제되기 전까지 무조건 제외합니다.
-    항목 형태: (series_key, raw_title, raw_sub, img_list, change_count)
+    - wt_day가 없는 항목(NULL)은 제외합니다.
+    - today_only=True(기본값)일 때는 실행 시점의 오늘 요일(get_today_wt_day())과 일치하는 회차만 조회합니다.
+    - TRAP_SKIP에 등록된 (GBUN, TITLE, SUBTITLE)은 갱신 삭제되기 전까지 무조건 제외합니다.
+    항목 형태: (series_key, raw_title, raw_sub, img_list, change_count, wt_day)
     """
     con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
     tasks = []
+    today_wt_day = get_today_wt_day(sunday_is_zero=True)
 
     try:
         ep_query = (
             "SELECT e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT, "
-            "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
+            "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT, e.WT_DAY "
             "FROM EPISODES e "
             "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
             "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
+            "AND e.WT_DAY IS NOT NULL "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM s_db.TRAP_SKIP t "
             "  WHERE t.GBUN = e.EP_TYPE AND t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE"
             ")"
         )
         ep_params = [gbun]
+        if today_only:
+            ep_query += " AND e.WT_DAY = ?"
+            ep_params.append(today_wt_day)
         if title_filter:
             ep_query += " AND e.TITLE LIKE ?"
             ep_params.append(f"%{title_filter}%")
@@ -1025,14 +1020,15 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
         ep_query += " ORDER BY CHG_CNT DESC, e.TITLE ASC, e.SUBTITLE ASC"
 
         ep_rows = con_l.execute(ep_query, ep_params).fetchall()
-        seen_keys = set()
 
         for r in ep_rows:
             s_key = r["SERIES_KEY"]
             raw_title = r["TITLE"]
             raw_sub = r["SUBTITLE"]
             chg_cnt = int(r["CHG_CNT"] or 0)
-            seen_keys.add((raw_title, raw_sub))
+            wt_day_val = _parse_wt_day(r["WT_DAY"])
+            if wt_day_val is None:
+                continue
 
             try:
                 parsed_imgs = json.loads(r["IMAGES_JSON"]) if r["IMAGES_JSON"] else []
@@ -1054,51 +1050,8 @@ def _load_download_tasks(con_l, gbun: str, title_filter: str | None, sub_filter:
                 img_list.append((src, num_int))
 
             if img_list:
-                tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt))
+                tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt, wt_day_val))
 
-        db_table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
-        flat_query = (
-            f"SELECT a.TITLE, a.SUBTITLE, COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT FROM {db_table} a "
-            f"LEFT JOIN s_db.STATUS s ON a.TITLE = s.TITLE AND a.SUBTITLE = s.SUBTITLE "
-            f"LEFT JOIN EPISODES e ON e.EP_TYPE = ? AND e.TITLE = a.TITLE AND e.SUBTITLE = a.SUBTITLE "
-            f"WHERE (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND a.TOTAL_COUNT > 0 "
-            f"AND NOT EXISTS ("
-            f"  SELECT 1 FROM s_db.TRAP_SKIP t "
-            f"  WHERE t.GBUN = ? AND t.TITLE = a.TITLE AND t.SUBTITLE = a.SUBTITLE"
-            f")"
-        )
-        flat_params = [gbun, gbun]
-        if title_filter:
-            flat_query += " AND a.TITLE LIKE ?"
-            flat_params.append(f"%{title_filter}%")
-        if sub_filter:
-            flat_query += " AND a.SUBTITLE LIKE ?"
-            flat_params.append(f"%{sub_filter}%")
-        flat_query += " GROUP BY a.TITLE, a.SUBTITLE ORDER BY a.TITLE ASC, a.SUBTITLE ASC"
-
-        fallback_items = []
-        for t_title, t_sub, raw_chg in con_l.execute(flat_query, flat_params).fetchall():
-            if (t_title, t_sub) in seen_keys:
-                continue
-            chg_row = con_l.execute(
-                "SELECT SERIES_KEY, COALESCE(TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT "
-                "FROM EPISODES WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ? LIMIT 1",
-                (gbun, t_title, t_sub),
-            ).fetchone()
-            s_key = chg_row["SERIES_KEY"] if chg_row else f"/{t_title}"
-            chg_cnt = int(chg_row["CHG_CNT"] if chg_row else (raw_chg or 0))
-
-            rows = con_l.execute(
-                f"SELECT DISTINCT WEBTOON_IMAGE, WEBTOON_IMAGE_NUMBER FROM {db_table} "
-                f"WHERE TITLE=? AND SUBTITLE=? ORDER BY WEBTOON_IMAGE_NUMBER ASC",
-                (t_title, t_sub),
-            ).fetchall()
-            img_list = [(str(r[0]).strip(), int(r[1])) for r in rows if r[0]]
-            if img_list:
-                fallback_items.append((s_key, t_title, t_sub, img_list, chg_cnt))
-
-        fallback_items.sort(key=lambda x: (-x[4], x[1], x[2]))
-        tasks.extend(fallback_items)
         tasks.sort(key=lambda x: (-x[4], x[1], x[2]))
         return tasks
     finally:
@@ -1114,9 +1067,16 @@ def _fetch_next_download_task(
     title_filter: str | None,
     sub_filter: str | None,
     attempted_failed: set[tuple[str, str]],
+    today_only: bool = True,
 ):
     """현재 우선순위 기준으로 아직 실패 제외되지 않은 최상위 미완료 1건을 반환합니다."""
-    tasks = _load_download_tasks(con_l, gbun, title_filter, sub_filter)
+    tasks = _load_download_tasks(
+        con_l=con_l,
+        gbun=gbun,
+        title_filter=title_filter,
+        sub_filter=sub_filter,
+        today_only=today_only,
+    )
     for task in tasks:
         if (task[1], task[2]) not in attempted_failed:
             return task
@@ -1146,7 +1106,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
         http_client.headers.update(DEFAULT_HEADERS)
 
     try:
-        logger.info(f"== [{gbun}] 다운로드 엔진 가동 ==")
+        today_wt_day = get_today_wt_day(sunday_is_zero=True)
+        today_only = not bool(title_filter or sub_filter)
+        if today_only:
+            logger.info(f"== [{gbun}] 다운로드 엔진 가동 (오늘 요일 wt_day={today_wt_day} 기준) ==")
+        else:
+            logger.info(f"== [{gbun}] 다운로드 엔진 가동 (개별 지정 필터: title={title_filter}, sub={sub_filter}) ==")
 
         total, used, free = shutil.disk_usage(WEBTOON_PATH)
         free_gb = free // (2**30)
@@ -1170,24 +1135,25 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                     title_filter=title_filter,
                     sub_filter=sub_filter,
                     attempted_failed=attempted_failed,
+                    today_only=today_only,
                 )
 
             if not next_task:
                 break
 
-            series_key, raw_title, raw_sub, img_list, chg_cnt = next_task
+            series_key, raw_title, raw_sub, img_list, chg_cnt, task_wt_day = next_task
             t_title = raw_title
             t_title_clean = sanitize_filename(raw_title.replace(" ", "").strip())
             t_sub_clean = sanitize_filename(raw_sub.replace(" ", "").strip())
             formatted_sub = format_subtitle(t_sub_clean)
 
             try:
-                log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub} (chg={chg_cnt})")
+                log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub} (wt_day={task_wt_day}, chg={chg_cnt})")
 
                 cur_c = len(img_list)
                 tar_c = cur_c
 
-                log_and_print(f" -> [{gbun.upper()}] {t_title} {formatted_sub} ({cur_c}/{tar_c}, chg={chg_cnt})")
+                log_and_print(f" -> [{gbun.upper()}] {t_title} {formatted_sub} ({cur_c}/{tar_c}, wt_day={task_wt_day}, chg={chg_cnt})")
 
                 if cur_c <= 0:
                     attempted_failed.add((raw_title, raw_sub))
@@ -1205,15 +1171,17 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                     img_file = os.path.join(f_path, f"{int(img_num):03d}.jpg")
                     host = urlparse(img_url).netloc
                     success = False
+                    trap_detected = False
 
                     if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
                         is_trap, dhash_hex, min_dist = is_trap_image(img_file)
                         if is_trap:
+                            trap_detected = True
                             trap_count += 1
                             episode_complete_ready = False
                             log_and_print(
                                 f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
-                                f"dHash={dhash_hex}, dist={min_dist}) -> 미완료 처리",
+                                f"dHash={dhash_hex}, dist={min_dist}) -> 회차 즉시 건너뜀",
                                 "warning",
                             )
                             try:
@@ -1244,11 +1212,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 
                                     is_trap, dhash_hex, min_dist = is_trap_image(img_file)
                                     if is_trap:
+                                        trap_detected = True
                                         trap_count += 1
                                         episode_complete_ready = False
                                         log_and_print(
                                             f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
-                                            f"dHash={dhash_hex}, dist={min_dist}) -> 미완료 처리",
+                                            f"dHash={dhash_hex}, dist={min_dist}) -> 회차 즉시 건너뜀",
                                             "warning",
                                         )
                                         try:
@@ -1281,6 +1250,9 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                     f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
                                 )
                                 time.sleep(wait_sec)
+
+                    if trap_detected:
+                        break
 
                     if not success:
                         failed_count += 1
