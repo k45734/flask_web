@@ -1,28 +1,35 @@
 {% extends "base.html" %}
 {% block content %}
 
-<div class="container mt-3"> 
-    <div class="text-center mb-2"> 
-        <h4 class="fw-bold">웹툰 리스트 목록 ({{ '성인' if gbun == 'adult' else '일반' }})</h4>
+<div class="container mt-3">
+    <div class="text-center mb-2">
+        <h4 class="fw-bold">
+            웹툰 리스트 목록
+            ({{ '전체' if gbun == 'all' else ('성인' if gbun == 'adult' else '일반') }})
+        </h4>
     </div>
 
-    <div class="row mb-2 justify-content-center"> 
+    <div class="row mb-2 justify-content-center">
         <div class="col-md-8">
             <form action="{{ url_for('webtoon.index_list') }}" method="get">
-                <input type="hidden" name="gbun" value="{{ gbun }}">
-                <div class="input-group input-group-sm shadow-sm"> 
+                <div class="input-group input-group-sm shadow-sm">
+                    <select name="gbun" class="form-select" style="max-width: 120px;">
+                        <option value="all" {% if gbun == 'all' or not gbun %}selected{% endif %}>전체</option>
+                        <option value="normal" {% if gbun == 'normal' %}selected{% endif %}>일반</option>
+                        <option value="adult" {% if gbun == 'adult' %}selected{% endif %}>성인</option>
+                    </select>
                     <input type="text" name="search" class="form-control" placeholder="웹툰 제목 검색..." value="{{ search or '' }}">
                     <button class="btn btn-primary" type="submit">검색</button>
-                    {% if search %}
-                    <a href="{{ url_for('webtoon.index_list', gbun=gbun) }}" class="btn btn-outline-secondary">초기화</a>
+                    {% if search or gbun != 'all' %}
+                    <a href="{{ url_for('webtoon.index_list', gbun='all') }}" class="btn btn-outline-secondary">초기화</a>
                     {% endif %}
                 </div>
             </form>
         </div>
     </div>
 
-    <div class="table-responsive"> 
-        <table class="table table-sm table-hover table-bordered shadow-sm" style="text-align: center;"> 
+    <div class="table-responsive">
+        <table class="table table-sm table-hover table-bordered shadow-sm" style="text-align: center;">
             <thead class="table-dark">
                 <tr>
                     <th style="width: 30%;">제목</th>
@@ -35,53 +42,59 @@
             </thead>
             <tbody>
                 {% for i in wow %}
+                {% set row_gbun = i['GBUN'] if ('GBUN' in i.keys() and i['GBUN']) else (gbun if gbun in ('adult', 'normal') else 'normal') %}
+                {% set form_id = 'dl-form-' ~ loop.index %}
                 <tr>
-                    <form action="{{ url_for('webtoon.now_down') }}" method="GET">
-                        <input type='hidden' name='gbun' value="{{ gbun }}">
-                        <input type="hidden" name="title" value="{{ i['TITLE'] }}">
-                        <input type="hidden" name="subtitle" value="{{ i['SUBTITLE'] }}">
-                        
-                        <td class="align-middle text-start px-3 text-truncate" style="max-width: 200px;" title="{{ i['TITLE'] }}">
-                            <strong>{{ i['TITLE'] }}</strong>
-                        </td>
-                        <td class="align-middle text-start px-3">{{ i['SUBTITLE'] }}</td>
-                        
-                        <td class="align-middle">
-                            <select name="compress" class="form-select form-select-sm">
-                                <option value="1" selected>압축사용</option>
-                                <option value="0">안함</option>
-                            </select>
-                        </td>
-                        
-                        <td class="align-middle">
-                            <select name="cbz" class="form-select form-select-sm">
-                                <option value="0" selected>CBZ</option>
-                                <option value="1">ZIP</option>
-                            </select>
-                        </td>
-                        
-                        <td class="align-middle">
-                            {% set current = i['CURRENT_COUNT'] or 0 %}
-                            {% set total = i['TOTAL_COUNT'] or 0 %}
-                            <div class="d-flex flex-column align-items-center">
-                                <span class="badge {{ 'bg-success' if (current >= total and total > 0) else 'bg-warning text-dark' }} mb-1">
-                                    {{ current }} / {{ total }}
-                                </span>
-                                <div class="progress w-75" style="height: 5px;">
-                                    <div class="progress-bar {{ 'bg-success' if current >= total else 'bg-primary' }}" 
-                                         role="progressbar" 
-                                         style="width: {{ (current / total * 100) if total > 0 else 0 }}%;">
-                                    </div>
+                    <td class="align-middle text-start px-3 text-truncate" style="max-width: 200px;" title="{{ i['TITLE'] }}">
+                        <form id="{{ form_id }}" action="{{ url_for('webtoon.now_down') }}" method="GET" style="display:none;">
+                            <input type="hidden" name="gbun" value="{{ row_gbun }}">
+                            <input type="hidden" name="title" value="{{ i['TITLE'] }}">
+                            <input type="hidden" name="subtitle" value="{{ i['SUBTITLE'] }}">
+                        </form>
+                        <strong>{{ i['TITLE'] }}</strong>
+                        {% if gbun == 'all' %}
+                        <span class="badge {{ 'bg-danger' if row_gbun == 'adult' else 'bg-secondary' }} ms-1">
+                            {{ '성인' if row_gbun == 'adult' else '일반' }}
+                        </span>
+                        {% endif %}
+                    </td>
+                    <td class="align-middle text-start px-3">{{ i['SUBTITLE'] }}</td>
+
+                    <td class="align-middle">
+                        <select name="compress" form="{{ form_id }}" class="form-select form-select-sm">
+                            <option value="1" selected>압축사용</option>
+                            <option value="0">안함</option>
+                        </select>
+                    </td>
+
+                    <td class="align-middle">
+                        <select name="cbz" form="{{ form_id }}" class="form-select form-select-sm">
+                            <option value="0" selected>CBZ</option>
+                            <option value="1">ZIP</option>
+                        </select>
+                    </td>
+
+                    <td class="align-middle">
+                        {% set current = i['CURRENT_COUNT'] or 0 %}
+                        {% set total = i['TOTAL_COUNT'] or 0 %}
+                        <div class="d-flex flex-column align-items-center">
+                            <span class="badge {{ 'bg-success' if (current >= total and total > 0) else 'bg-warning text-dark' }} mb-1">
+                                {{ current }} / {{ total }}
+                            </span>
+                            <div class="progress w-75" style="height: 5px;">
+                                <div class="progress-bar {{ 'bg-success' if current >= total else 'bg-primary' }}"
+                                     role="progressbar"
+                                     style="width: {{ (current / total * 100) if total > 0 else 0 }}%;">
                                 </div>
                             </div>
-                        </td>
-                        
-                        <td class="align-middle">
-                            <button type="submit" class="btn btn-outline-success btn-sm w-100 fw-bold">
-                                <i class="bi bi-download"></i> 다운
-                            </button>
-                        </td>
-                    </form>
+                        </div>
+                    </td>
+
+                    <td class="align-middle">
+                        <button type="submit" form="{{ form_id }}" class="btn btn-outline-success btn-sm w-100 fw-bold">
+                            <i class="bi bi-download"></i> 다운
+                        </button>
+                    </td>
                 </tr>
                 {% else %}
                 <tr>
@@ -105,7 +118,6 @@
 </div>
 
 <style>
-    /* 테이블 가독성을 위한 스타일 추가 */
     .table th { vertical-align: middle; font-size: 0.9rem; }
     .table td { font-size: 0.85rem; }
     .progress { background-color: #e9ecef; }

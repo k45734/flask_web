@@ -1524,38 +1524,71 @@ def index():
 
 @webtoon.route('index_list')
 def index_list():
-    raw_gbun = request.args.get('gbun', 'adult')
-    gbun = 'normal' if raw_gbun == 'normal' else 'adult'
-    search, page = request.args.get('search', '').strip(), request.args.get('page', type=int, default=1)
-    table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
+    raw_gbun = request.args.get('gbun', 'all').strip().lower()
+    gbun = raw_gbun if raw_gbun in ('all', 'normal', 'adult') else 'all'
+    search = request.args.get('search', '').strip()
+    page = request.args.get('page', type=int, default=1)
+
     with get_list_db() as con:
         cur = con.cursor()
-        cur.execute(f"SELECT name FROM sqlite_master WHERE type='table' AND name='{table}'")
-        if not cur.fetchone():
-            return render_template('webtoon_list.html', wow=[], pagination=None, gbun=gbun)
+        has_adult = bool(cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='TOON'").fetchone())
+        has_normal = bool(cur.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='TOON_NORMAL'").fetchone())
 
-        where, param = ("WHERE TITLE LIKE ?", [f"%{search}%"]) if search else ("", [])
+        if not has_adult and not has_normal:
+            return render_template('webtoon_list.html', wow=[], pagination=None, gbun=gbun, search=search)
 
-        query = f"""
-            SELECT
-                TITLE,
-                SUBTITLE,
-                TOTAL_COUNT,
-                COUNT(DISTINCT WEBTOON_IMAGE_NUMBER) as CURRENT_COUNT
-            FROM {table}
-            {where}
-            GROUP BY TITLE, SUBTITLE
-            ORDER BY TITLE ASC
-            LIMIT 15 OFFSET {(page-1)*15}
-        """
-        cur.execute(query, param)
-        wow = cur.fetchall()
+        where = "WHERE TITLE LIKE ?" if search else ""
+        param = [f"%{search}%"] if search else []
 
-        cur.execute(f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} {where} GROUP BY TITLE, SUBTITLE)", param)
-        total = cur.fetchone()[0]
+        if gbun == 'all' and has_adult and has_normal:
+            source_sql = """
+                SELECT 'adult' AS GBUN, TITLE, SUBTITLE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT FROM TOON
+                UNION ALL
+                SELECT 'normal' AS GBUN, TITLE, SUBTITLE, WEBTOON_IMAGE_NUMBER, TOTAL_COUNT FROM TOON_NORMAL
+            """
+            query = f"""
+                SELECT
+                    GBUN,
+                    TITLE,
+                    SUBTITLE,
+                    MAX(TOTAL_COUNT) AS TOTAL_COUNT,
+                    COUNT(DISTINCT WEBTOON_IMAGE_NUMBER) AS CURRENT_COUNT
+                FROM ({source_sql})
+                {where}
+                GROUP BY GBUN, TITLE, SUBTITLE
+                ORDER BY TITLE ASC, SUBTITLE ASC
+                LIMIT 15 OFFSET {(page - 1) * 15}
+            """
+            count_query = f"SELECT COUNT(*) FROM (SELECT 1 FROM ({source_sql}) {where} GROUP BY GBUN, TITLE, SUBTITLE)"
+            cur.execute(query, param)
+            wow = cur.fetchall()
+            cur.execute(count_query, param)
+            total = cur.fetchone()[0]
+        else:
+            effective_gbun = 'adult' if (gbun == 'adult' or not has_normal) else 'normal'
+            table = 'TOON' if effective_gbun == 'adult' else 'TOON_NORMAL'
+            query = f"""
+                SELECT
+                    '{effective_gbun}' AS GBUN,
+                    TITLE,
+                    SUBTITLE,
+                    MAX(TOTAL_COUNT) AS TOTAL_COUNT,
+                    COUNT(DISTINCT WEBTOON_IMAGE_NUMBER) AS CURRENT_COUNT
+                FROM {table}
+                {where}
+                GROUP BY TITLE, SUBTITLE
+                ORDER BY TITLE ASC, SUBTITLE ASC
+                LIMIT 15 OFFSET {(page - 1) * 15}
+            """
+            count_query = f"SELECT COUNT(*) FROM (SELECT 1 FROM {table} {where} GROUP BY TITLE, SUBTITLE)"
+            cur.execute(query, param)
+            wow = cur.fetchall()
+            cur.execute(count_query, param)
+            total = cur.fetchone()[0]
 
     pagination = Pagination(page=page, total=total, per_page=15, bs_version=4, add_args={'gbun': gbun, 'search': search})
     return render_template('webtoon_list.html', wow=wow, pagination=pagination, gbun=gbun, search=search)
+
 
 
 @webtoon.route('/alim_list')
