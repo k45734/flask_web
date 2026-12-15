@@ -122,6 +122,37 @@ def _parse_wt_day(raw_val) -> int | None:
         return None
 
 
+def _parse_is_adult(raw_val, fallback_ep_type: str | None = None) -> int:
+    """IS_ADULT 값을 0 또는 1 정수로 정규화합니다."""
+    if raw_val is not None and raw_val != "":
+        if isinstance(raw_val, bool):
+            return 1 if raw_val else 0
+        try:
+            return 1 if int(raw_val) == 1 else 0
+        except (ValueError, TypeError):
+            s = str(raw_val).strip().lower()
+            if s in ("true", "1", "yes", "y", "adult"):
+                return 1
+            if s in ("false", "0", "no", "n", "normal"):
+                return 0
+    if fallback_ep_type and str(fallback_ep_type).strip().lower() == "adult":
+        return 1
+    return 0
+
+
+def _resolve_gbun_filter(gbun: str | None) -> tuple[str, list[int], str]:
+    """
+    gbun 값('all', 'normal', 'adult')에 따라 조회할 IS_ADULT 목록과 락 태그를 반환합니다.
+    반환: (normalized_gbun, allowed_adult_flags, lock_tag)
+    """
+    g = str(gbun or "all").strip().lower()
+    if g == "adult":
+        return "adult", [1], "adult"
+    if g == "normal":
+        return "normal", [0], "normal"
+    return "all", [0, 1], "all"
+
+
 def load_bot_token_from_file(token_file: str = BOT_TOKEN_FILE) -> str:
     """bot_token.json 파일에서 봇 토큰 문자열을 읽어옵니다."""
     if not token_file or not os.path.exists(token_file):
@@ -281,7 +312,7 @@ def resolve_image_url(img_url: str, base_url: str | None = None) -> str:
 
 
 def _ensure_episode_columns(con):
-    """기존 EPISODES 테이블에 누락된 컬럼이 있으면 추가합니다."""
+    """기존 EPISODES 테이블에 누락된 컬럼이 있으면 추가하고 IS_ADULT 값을 동기화합니다."""
     cols = {
         row["name"].upper()
         for row in con.execute("PRAGMA table_info(EPISODES)").fetchall()
@@ -290,6 +321,24 @@ def _ensure_episode_columns(con):
         con.execute("ALTER TABLE EPISODES ADD COLUMN TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0")
     if "WT_DAY" not in cols:
         con.execute("ALTER TABLE EPISODES ADD COLUMN WT_DAY INTEGER")
+    if "IS_ADULT" not in cols:
+        con.execute("ALTER TABLE EPISODES ADD COLUMN IS_ADULT INTEGER DEFAULT 0")
+        con.execute(
+            "UPDATE EPISODES SET IS_ADULT = CASE WHEN LOWER(COALESCE(EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END"
+        )
+
+
+def _ensure_trap_skip_columns(con):
+    """기존 TRAP_SKIP 테이블에 IS_ADULT 컬럼이 있으면 동기화합니다."""
+    cols = {
+        row["name"].upper()
+        for row in con.execute("PRAGMA table_info(TRAP_SKIP)").fetchall()
+    }
+    if "IS_ADULT" not in cols:
+        con.execute("ALTER TABLE TRAP_SKIP ADD COLUMN IS_ADULT INTEGER DEFAULT 0")
+        con.execute(
+            "UPDATE TRAP_SKIP SET IS_ADULT = CASE WHEN LOWER(COALESCE(GBUN, '')) = 'adult' THEN 1 ELSE 0 END"
+        )
 
 
 def get_list_db():
@@ -307,7 +356,8 @@ def get_list_db():
         "CREATE TABLE IF NOT EXISTS EPISODES ("
         "EP_TYPE TEXT NOT NULL, SERIES_KEY TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
         "SITE TEXT DEFAULT 'WEB', EP_URL TEXT, IMAGES_JSON TEXT, IMG_COUNT INTEGER DEFAULT 0, "
-        "TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0, WT_DAY INTEGER, COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
+        "TOON_IMG_CHANGE_COUNT INTEGER DEFAULT 0, WT_DAY INTEGER, IS_ADULT INTEGER DEFAULT 0, "
+        "COMPLETE TEXT DEFAULT 'False', UPDATED_AT TEXT, "
         "PRIMARY KEY (EP_TYPE, SERIES_KEY, SUBTITLE))"
     )
     _ensure_episode_columns(con)
@@ -337,9 +387,10 @@ def get_status_db():
     con.execute(
         "CREATE TABLE IF NOT EXISTS TRAP_SKIP ("
         "GBUN TEXT NOT NULL, TITLE TEXT NOT NULL, SUBTITLE TEXT NOT NULL, "
-        "BLOCKED_CHG_COUNT INTEGER NOT NULL DEFAULT 0, UPDATED_AT TEXT, "
+        "BLOCKED_CHG_COUNT INTEGER NOT NULL DEFAULT 0, IS_ADULT INTEGER DEFAULT 0, UPDATED_AT TEXT, "
         "PRIMARY KEY(GBUN, TITLE, SUBTITLE))"
     )
+    _ensure_trap_skip_columns(con)
     return con
 
 
@@ -391,18 +442,14 @@ def _should_update_episode(
     subtitle: str,
     incoming_change_count: int | None,
     incoming_wt_day: int | None = None,
+    incoming_is_adult: int | None = None,
 ) -> tuple[bool, int | None, str]:
     """
-    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT 및 WT_DAY와 비교해 갱신 여부를 판단합니다.
-    - 기존 행이 없으면 갱신 (True)
-    - 수신 값에 toon_img_change_count가 없으면(None) 갱신 (True)
-    - 수신 값이 기존 값보다 높으면 갱신 (True)
-    - WT_DAY 값이 기존과 다르면 갱신 (True)
-    - 그 외(변경 카운트 미증가 및 WT_DAY 동일)면 스킵 (False)
-    반환: (should_update, existing_change_count, reason)
+    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT와 비교해 갱신 여부를 판단합니다.
     """
     row = con.execute(
-        "SELECT TOON_IMG_CHANGE_COUNT, WT_DAY FROM EPISODES WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
+        "SELECT TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT FROM EPISODES "
+        "WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
         (ep_type, series_key, subtitle),
     ).fetchone()
 
@@ -414,6 +461,7 @@ def _should_update_episode(
         existing_count = 0
 
     existing_wt_day = _parse_wt_day(row["WT_DAY"])
+    existing_is_adult = _parse_is_adult(row["IS_ADULT"], ep_type)
 
     if incoming_change_count is None:
         return True, existing_count, "변경 카운트 필드 없음(기존 호환 갱신)"
@@ -423,6 +471,9 @@ def _should_update_episode(
 
     if incoming_wt_day is not None and existing_wt_day != incoming_wt_day:
         return True, existing_count, f"요일 변경 ({existing_wt_day} -> {incoming_wt_day})"
+
+    if incoming_is_adult is not None and existing_is_adult != incoming_is_adult:
+        return True, existing_count, f"성인여부 변경 ({existing_is_adult} -> {incoming_is_adult})"
 
     return False, existing_count, f"변경 카운트 미증가 ({existing_count} >= {incoming_change_count})"
 
@@ -461,6 +512,7 @@ def _upsert_episode_record(
     now_str: str | None = None,
     toon_img_change_count: int | None = None,
     wt_day: int | None = None,
+    is_adult: int | None = None,
 ) -> tuple[bool, int]:
     """
     DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
@@ -472,16 +524,20 @@ def _upsert_episode_record(
         log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 저장 스킵 (wt_day 없음)")
         return False, 0
 
+    adult_flag = _parse_is_adult(is_adult, ep_type)
+    normalized_type = "adult" if adult_flag == 1 else "normal"
+
     should_update, existing_count, reason = _should_update_episode(
         con=con,
-        ep_type=ep_type,
+        ep_type=normalized_type,
         series_key=series_key,
         subtitle=subtitle,
         incoming_change_count=toon_img_change_count,
         incoming_wt_day=parsed_day,
+        incoming_is_adult=adult_flag,
     )
     if not should_update:
-        log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 업데이트 스킵 ({reason})")
+        log_and_print(f"      ⏭️ [{normalized_type}] {title} > {subtitle} 업데이트 스킵 ({reason})")
         return False, 0
 
     ts = now_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -520,9 +576,9 @@ def _upsert_episode_record(
         """
         INSERT INTO EPISODES (
             EP_TYPE, SERIES_KEY, TITLE, SUBTITLE, SITE, EP_URL,
-            IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, WT_DAY, COMPLETE, UPDATED_AT
+            IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT, COMPLETE, UPDATED_AT
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
         ON CONFLICT(EP_TYPE, SERIES_KEY, SUBTITLE) DO UPDATE SET
             TITLE = EXCLUDED.TITLE,
             SITE = COALESCE(EXCLUDED.SITE, EPISODES.SITE),
@@ -535,11 +591,12 @@ def _upsert_episode_record(
                 THEN EXCLUDED.WT_DAY
                 ELSE EPISODES.WT_DAY
             END,
+            IS_ADULT = EXCLUDED.IS_ADULT,
             COMPLETE = 'False',
             UPDATED_AT = EXCLUDED.UPDATED_AT
         """,
         (
-            ep_type,
+            normalized_type,
             series_key,
             title,
             subtitle,
@@ -549,11 +606,12 @@ def _upsert_episode_record(
             img_count,
             effective_change_count,
             parsed_day,
+            adult_flag,
             ts,
         ),
     )
-    _sync_flat_rows(con, ep_type, title, subtitle, normalized_imgs)
-    _clear_trap_skip(ep_type, title, subtitle)
+    _sync_flat_rows(con, normalized_type, title, subtitle, normalized_imgs)
+    _clear_trap_skip(normalized_type, title, subtitle)
     return True, img_count
 
 
@@ -724,7 +782,9 @@ def decode_and_save_to_db(msg_text: str):
             return False
 
         ep_type = str(payload.get("type") or "normal").strip().lower()
-        is_adult = 1 if ep_type == "adult" else 0
+        raw_adult = payload.get("is_adult") if "is_adult" in payload else None
+        is_adult = _parse_is_adult(raw_adult, fallback_ep_type=ep_type)
+        ep_type = "adult" if is_adult == 1 else "normal"
 
         series_info = payload.get("series") or {}
         episode_info = payload.get("episode") or {}
@@ -801,6 +861,7 @@ def decode_and_save_to_db(msg_text: str):
                 subtitle=subtitle,
                 incoming_change_count=incoming_change_count,
                 incoming_wt_day=incoming_wt_day,
+                incoming_is_adult=is_adult,
             )
             if not should_update:
                 con.execute(
@@ -852,7 +913,7 @@ def decode_and_save_to_db(msg_text: str):
                 con.commit()
                 log_and_print(
                     f"      ⏳ [{ep_type}] {title} > {subtitle} 파트 수신 중 "
-                    f"({len(received_part_nums)}/{expected_total}, wt_day={incoming_wt_day})"
+                    f"({len(received_part_nums)}/{expected_total}, wt_day={incoming_wt_day}, is_adult={is_adult})"
                 )
                 return True
 
@@ -892,6 +953,7 @@ def decode_and_save_to_db(msg_text: str):
                 now_str=now_str,
                 toon_img_change_count=incoming_change_count,
                 wt_day=incoming_wt_day,
+                is_adult=is_adult,
             )
 
             con.execute(
@@ -903,7 +965,7 @@ def decode_and_save_to_db(msg_text: str):
         if updated:
             log_and_print(
                 f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
-                f"({saved_count}/{total_img_count}장, {expected_total}파트, wt_day={incoming_wt_day}, chg={incoming_change_count})"
+                f"({saved_count}/{total_img_count}장, {expected_total}파트, wt_day={incoming_wt_day}, is_adult={is_adult}, chg={incoming_change_count})"
             )
         return True
 
@@ -933,6 +995,7 @@ def build_comic_info_xml(
     raw_title: str,
     formatted_sub: str,
     page_count: int,
+    is_adult: int | None = None,
 ) -> bytes:
     """SERIES_META 및 EPISODES 정보를 바탕으로 Kavita 호환 ComicInfo.xml 바이트를 생성합니다."""
     meta_row = None
@@ -951,7 +1014,13 @@ def build_comic_info_xml(
     writer = str((meta_row["AUTHOR"] if meta_row and meta_row["AUTHOR"] else "") or "").strip()
     summary = str((meta_row["SYNOPSIS"] if meta_row and meta_row["SYNOPSIS"] else "") or "").strip()
     total_count = meta_row["TOTAL_COUNT"] if meta_row and meta_row["TOTAL_COUNT"] is not None else None
-    is_adult = int(meta_row["IS_ADULT"] or 0) if meta_row and "IS_ADULT" in meta_row.keys() else (1 if gbun == "adult" else 0)
+
+    if is_adult is not None:
+        adult_flag = _parse_is_adult(is_adult, gbun)
+    elif meta_row and "IS_ADULT" in meta_row.keys() and meta_row["IS_ADULT"] is not None:
+        adult_flag = _parse_is_adult(meta_row["IS_ADULT"], gbun)
+    else:
+        adult_flag = 1 if str(gbun).strip().lower() == "adult" else 0
 
     m_num = re.search(r"(\d+)", str(formatted_sub or ""))
     ep_number_str = str(int(m_num.group(1))) if m_num else ""
@@ -971,7 +1040,7 @@ def build_comic_info_xml(
     add_tag("Summary", summary)
     add_tag("PageCount", int(page_count))
     add_tag("Manga", "Yes")
-    add_tag("AgeRating", "Adults Only 18+" if (is_adult == 1 or gbun == "adult") else "Everyone")
+    add_tag("AgeRating", "Adults Only 18+" if adult_flag == 1 else "Everyone")
 
     return tostring(root, encoding="utf-8", xml_declaration=True)
 
@@ -984,30 +1053,35 @@ def _load_download_tasks(
     today_only: bool = True,
 ):
     """
-    미완료 회차를 TOON_IMG_CHANGE_COUNT 내림차순으로 정렬해 반환합니다.
-    - wt_day가 없는 항목(NULL)은 제외합니다.
-    - today_only=True(기본값)일 때는 실행 시점의 오늘 요일(get_today_wt_day())과 일치하는 회차만 조회합니다.
-    - TRAP_SKIP에 등록된 (GBUN, TITLE, SUBTITLE)은 갱신 삭제되기 전까지 무조건 제외합니다.
-    항목 형태: (series_key, raw_title, raw_sub, img_list, change_count, wt_day)
+    미완료 회차를 gbun('all' | 'normal' | 'adult')의 IS_ADULT 조건 및
+    TOON_IMG_CHANGE_COUNT 내림차순으로 한 번에 조회해 반환합니다.
+    항목 형태: (series_key, raw_title, raw_sub, img_list, change_count, wt_day, is_adult)
     """
     con_l.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
     tasks = []
     today_wt_day = get_today_wt_day(sunday_is_zero=True)
+    _, allowed_adult_flags, _ = _resolve_gbun_filter(gbun)
 
     try:
+        adult_placeholders = ",".join("?" for _ in allowed_adult_flags)
         ep_query = (
-            "SELECT e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT, "
-            "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT, e.WT_DAY "
+            "SELECT e.EP_TYPE, e.SERIES_KEY, e.TITLE, e.SUBTITLE, e.IMAGES_JSON, e.IMG_COUNT, "
+            "COALESCE(e.TOON_IMG_CHANGE_COUNT, 0) AS CHG_CNT, e.WT_DAY, "
+            "COALESCE(e.IS_ADULT, CASE WHEN LOWER(COALESCE(e.EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) AS EFF_IS_ADULT "
             "FROM EPISODES e "
             "LEFT JOIN s_db.STATUS s ON e.TITLE = s.TITLE AND e.SUBTITLE = s.SUBTITLE "
-            "WHERE e.EP_TYPE = ? AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
+            f"WHERE COALESCE(e.IS_ADULT, CASE WHEN LOWER(COALESCE(e.EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) IN ({adult_placeholders}) "
+            "AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
             "AND e.WT_DAY IS NOT NULL "
             "AND NOT EXISTS ("
             "  SELECT 1 FROM s_db.TRAP_SKIP t "
-            "  WHERE t.GBUN = e.EP_TYPE AND t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE"
+            "  WHERE t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE "
+            "  AND (COALESCE(t.IS_ADULT, CASE WHEN LOWER(COALESCE(t.GBUN, '')) = 'adult' THEN 1 ELSE 0 END) = "
+            "       COALESCE(e.IS_ADULT, CASE WHEN LOWER(COALESCE(e.EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) "
+            "       OR LOWER(COALESCE(t.GBUN, '')) = LOWER(COALESCE(e.EP_TYPE, '')))"
             ")"
         )
-        ep_params = [gbun]
+        ep_params: list = list(allowed_adult_flags)
         if today_only:
             ep_query += " AND e.WT_DAY = ?"
             ep_params.append(today_wt_day)
@@ -1028,6 +1102,9 @@ def _load_download_tasks(
             chg_cnt = int(r["CHG_CNT"] or 0)
             wt_day_val = _parse_wt_day(r["WT_DAY"])
             if wt_day_val is None:
+                continue
+            adult_val = _parse_is_adult(r["EFF_IS_ADULT"], r["EP_TYPE"])
+            if adult_val not in allowed_adult_flags:
                 continue
 
             try:
@@ -1050,7 +1127,7 @@ def _load_download_tasks(
                 img_list.append((src, num_int))
 
             if img_list:
-                tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt, wt_day_val))
+                tasks.append((s_key, raw_title, raw_sub, img_list, chg_cnt, wt_day_val, adult_val))
 
         tasks.sort(key=lambda x: (-x[4], x[1], x[2]))
         return tasks
@@ -1066,7 +1143,7 @@ def _fetch_next_download_task(
     gbun: str,
     title_filter: str | None,
     sub_filter: str | None,
-    attempted_failed: set[tuple[str, str]],
+    attempted_failed: set[tuple[int, str, str]],
     today_only: bool = True,
 ):
     """현재 우선순위 기준으로 아직 실패 제외되지 않은 최상위 미완료 1건을 반환합니다."""
@@ -1078,14 +1155,15 @@ def _fetch_next_download_task(
         today_only=today_only,
     )
     for task in tasks:
-        if (task[1], task[2]) not in attempted_failed:
+        if (task[6], task[1], task[2]) not in attempted_failed:
             return task
     return None
 
 
 # --- [4. 강화된 다운로드 엔진] ---
-def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
-    lock_name = f"copytoon_{gbun}.lock"
+def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
+    norm_gbun, allowed_adult_flags, lock_tag = _resolve_gbun_filter(gbun)
+    lock_name = f"copytoon_{lock_tag}.lock"
     DB_DIR = os.path.dirname(STATUS_DB)
     LOCK_FILE = os.path.join(DB_DIR, lock_name)
 
@@ -1109,9 +1187,9 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
         today_wt_day = get_today_wt_day(sunday_is_zero=True)
         today_only = not bool(title_filter or sub_filter)
         if today_only:
-            logger.info(f"== [{gbun}] 다운로드 엔진 가동 (오늘 요일 wt_day={today_wt_day} 기준) ==")
+            logger.info(f"== [{norm_gbun}] 다운로드 엔진 가동 (오늘 요일 wt_day={today_wt_day}, IS_ADULT={allowed_adult_flags}) ==")
         else:
-            logger.info(f"== [{gbun}] 다운로드 엔진 가동 (개별 지정 필터: title={title_filter}, sub={sub_filter}) ==")
+            logger.info(f"== [{norm_gbun}] 다운로드 엔진 가동 (개별 필터: title={title_filter}, sub={sub_filter}, IS_ADULT={allowed_adult_flags}) ==")
 
         total, used, free = shutil.disk_usage(WEBTOON_PATH)
         free_gb = free // (2**30)
@@ -1122,16 +1200,16 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 
         active_base_url = get_active_base_url()
 
-        target_gbun_path = os.path.join(WEBTOON_PATH, gbun)
-        os.makedirs(target_gbun_path, exist_ok=True)
+        for flag in allowed_adult_flags:
+            os.makedirs(os.path.join(WEBTOON_PATH, "adult" if flag == 1 else "normal"), exist_ok=True)
 
-        attempted_failed: set[tuple[str, str]] = set()
+        attempted_failed: set[tuple[int, str, str]] = set()
 
         while True:
             with get_list_db() as con_l:
                 next_task = _fetch_next_download_task(
                     con_l=con_l,
-                    gbun=gbun,
+                    gbun=norm_gbun,
                     title_filter=title_filter,
                     sub_filter=sub_filter,
                     attempted_failed=attempted_failed,
@@ -1141,22 +1219,26 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
             if not next_task:
                 break
 
-            series_key, raw_title, raw_sub, img_list, chg_cnt, task_wt_day = next_task
+            series_key, raw_title, raw_sub, img_list, chg_cnt, task_wt_day, task_is_adult = next_task
+            item_gbun = "adult" if int(task_is_adult) == 1 else "normal"
+            target_gbun_path = os.path.join(WEBTOON_PATH, item_gbun)
+            os.makedirs(target_gbun_path, exist_ok=True)
+
             t_title = raw_title
             t_title_clean = sanitize_filename(raw_title.replace(" ", "").strip())
             t_sub_clean = sanitize_filename(raw_sub.replace(" ", "").strip())
             formatted_sub = format_subtitle(t_sub_clean)
 
             try:
-                log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub} (wt_day={task_wt_day}, chg={chg_cnt})")
+                log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub} (IS_ADULT={task_is_adult}/{item_gbun}, wt_day={task_wt_day}, chg={chg_cnt})")
 
                 cur_c = len(img_list)
                 tar_c = cur_c
 
-                log_and_print(f" -> [{gbun.upper()}] {t_title} {formatted_sub} ({cur_c}/{tar_c}, wt_day={task_wt_day}, chg={chg_cnt})")
+                log_and_print(f" -> [{item_gbun.upper()}|IS_ADULT={task_is_adult}] {t_title} {formatted_sub} ({cur_c}/{tar_c}, wt_day={task_wt_day}, chg={chg_cnt})")
 
                 if cur_c <= 0:
-                    attempted_failed.add((raw_title, raw_sub))
+                    attempted_failed.add((task_is_adult, raw_title, raw_sub))
                     continue
 
                 f_path = os.path.join(target_gbun_path, t_title_clean, formatted_sub)
@@ -1180,7 +1262,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                             trap_count += 1
                             episode_complete_ready = False
                             log_and_print(
-                                f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
+                                f"  🚫 [{item_gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
                                 f"dHash={dhash_hex}, dist={min_dist}) -> 회차 즉시 건너뜀",
                                 "warning",
                             )
@@ -1216,7 +1298,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                         trap_count += 1
                                         episode_complete_ready = False
                                         log_and_print(
-                                            f"  🚫 [{gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
+                                            f"  🚫 [{item_gbun}] {t_title} - {formatted_sub} 트랩 감지 ({int(img_num):03d}.jpg, "
                                             f"dHash={dhash_hex}, dist={min_dist}) -> 회차 즉시 건너뜀",
                                             "warning",
                                         )
@@ -1233,7 +1315,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                 else:
                                     wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                     log_and_print(
-                                        f"  - [{gbun}] {t_title} - {formatted_sub} "
+                                        f"  - [{item_gbun}] {t_title} - {formatted_sub} "
                                         f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
                                     )
                                     if r.status_code == 404:
@@ -1246,7 +1328,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                     host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
                                 wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                 log_and_print(
-                                    f"  - [{gbun}] {t_title} - {formatted_sub} "
+                                    f"  - [{item_gbun}] {t_title} - {formatted_sub} "
                                     f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
                                 )
                                 time.sleep(wait_sec)
@@ -1258,7 +1340,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                         failed_count += 1
                         episode_complete_ready = False
                         log_and_print(f"!!! [최종 실패] 이미지 URL 확인 필요: {int(img_num):03d}.jpg")
-                        log_and_print(f" [{gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
+                        log_and_print(f" [{item_gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
 
                 actual_files = [
                     f for f in os.listdir(f_path)
@@ -1270,20 +1352,21 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                         with get_status_db() as con_t:
                             con_t.execute(
                                 """
-                                INSERT INTO TRAP_SKIP (GBUN, TITLE, SUBTITLE, BLOCKED_CHG_COUNT, UPDATED_AT)
-                                VALUES (?, ?, ?, ?, ?)
+                                INSERT INTO TRAP_SKIP (GBUN, TITLE, SUBTITLE, BLOCKED_CHG_COUNT, IS_ADULT, UPDATED_AT)
+                                VALUES (?, ?, ?, ?, ?, ?)
                                 ON CONFLICT(GBUN, TITLE, SUBTITLE) DO UPDATE SET
                                     BLOCKED_CHG_COUNT = MAX(TRAP_SKIP.BLOCKED_CHG_COUNT, EXCLUDED.BLOCKED_CHG_COUNT),
+                                    IS_ADULT = EXCLUDED.IS_ADULT,
                                     UPDATED_AT = EXCLUDED.UPDATED_AT
                                 """,
-                                (gbun, raw_title, raw_sub, int(chg_cnt or 0), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+                                (item_gbun, raw_title, raw_sub, int(chg_cnt or 0), task_is_adult, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                             )
                             con_t.commit()
                     log_and_print(
-                        f"-> [{gbun}] {t_title} - {formatted_sub} [미완료 보류] "
+                        f"-> [{item_gbun}] {t_title} - {formatted_sub} [미완료 보류] "
                         f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}"
                     )
-                    attempted_failed.add((raw_title, raw_sub))
+                    attempted_failed.add((task_is_adult, raw_title, raw_sub))
                     continue
 
                 for file in actual_files:
@@ -1299,11 +1382,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                 with get_list_db() as con_meta:
                     comic_info_bytes = build_comic_info_xml(
                         con_l=con_meta,
-                        gbun=gbun,
+                        gbun=item_gbun,
                         series_key=series_key,
                         raw_title=raw_title,
                         formatted_sub=formatted_sub,
                         page_count=len(actual_files),
+                        is_adult=task_is_adult,
                     )
 
                 is_compression_success = True
@@ -1325,7 +1409,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                 pass
 
                         try:
-                            log_and_print(f"   📦 [{gbun}] 압축 진행 중... (시도 {retry_attempt}/{max_retries})")
+                            log_and_print(f"   📦 [{item_gbun}] 압축 진행 중... (시도 {retry_attempt}/{max_retries})")
 
                             valid_img_files = sorted([
                                 f for f in actual_files
@@ -1338,7 +1422,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                                     if os.path.exists(fp) and os.path.getsize(fp) > 0:
                                         z.write(fp, arcname=file)
                                     else:
-                                        logger.error(f"⚠️ [{gbun}] {t_title} - {file} 파일이 0바이트라 압축에서 제외됨")
+                                        logger.error(f"⚠️ [{item_gbun}] {t_title} - {file} 파일이 0바이트라 압축에서 제외됨")
                                 z.writestr("ComicInfo.xml", comic_info_bytes)
 
                             if os.path.exists(temp_z_name) and os.path.getsize(temp_z_name) > 22:
@@ -1369,7 +1453,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
 
                         if os.path.exists(z_name) and os.path.getsize(z_name) > 22:
                             shutil.rmtree(f_path, ignore_errors=True)
-                            log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} ComicInfo.xml 포함 및 무결성 검수 통과 완료 (원본 정리)")
+                            log_and_print(f"-> [{item_gbun}] {t_title} - {formatted_sub} ComicInfo.xml 포함 및 무결성 검수 통과 완료 (원본 정리)")
                         else:
                             log_and_print(f"⚠️ [경고] {t_title} - {formatted_sub} 최종 파일이 빈 껍데기(22바이트)로 확인됨! 원본 보존.", "error")
                             is_compression_success = False
@@ -1395,20 +1479,22 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun):
                         con_s.commit()
                     with get_list_db() as con_done:
                         con_done.execute(
-                            "UPDATE EPISODES SET COMPLETE = 'True' WHERE EP_TYPE = ? AND TITLE = ? AND SUBTITLE = ?",
-                            (gbun, raw_title, raw_sub),
+                            "UPDATE EPISODES SET COMPLETE = 'True' "
+                            "WHERE COALESCE(IS_ADULT, CASE WHEN LOWER(COALESCE(EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) = ? "
+                            "AND TITLE = ? AND SUBTITLE = ?",
+                            (task_is_adult, raw_title, raw_sub),
                         )
                         con_done.commit()
-                    log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} DB등록 완료")
+                    log_and_print(f"-> [{item_gbun}|IS_ADULT={task_is_adult}] {t_title} - {formatted_sub} DB등록 완료")
                 else:
-                    log_and_print(f"-> [{gbun}] {t_title} - {formatted_sub} 검증 실패로 인해 이번 주기 DB 완료 등록 보류")
-                    attempted_failed.add((raw_title, raw_sub))
+                    log_and_print(f"-> [{item_gbun}] {t_title} - {formatted_sub} 검증 실패로 인해 이번 주기 DB 완료 등록 보류")
+                    attempted_failed.add((task_is_adult, raw_title, raw_sub))
 
             except Exception as loop_e:
-                logger.error(f"회차 처리 중 오류 [{gbun}] {t_title} - {raw_sub} : {loop_e}")
-                attempted_failed.add((raw_title, raw_sub))
+                logger.error(f"회차 처리 중 오류 [{item_gbun}] {t_title} - {raw_sub} : {loop_e}")
+                attempted_failed.add((task_is_adult, raw_title, raw_sub))
 
-        logger.info(f"== [{gbun}] 다운로드 엔진 완료 ==")
+        logger.info(f"== [{norm_gbun}] 다운로드 엔진 완료 ==")
 
     except Exception as e:
         logger.error(f"Down Error: {e}")
@@ -1433,12 +1519,14 @@ def index():
         return redirect(url_for('main.index'))
     bot_token = sync_bot_token_between_file_and_db()
     chat_id = get_config('chat_id')
-    return render_template('webtoon.html', gbun='adult', bot_token=bot_token, chat_id=chat_id)
+    return render_template('webtoon.html', gbun='all', bot_token=bot_token, chat_id=chat_id)
 
 
 @webtoon.route('index_list')
 def index_list():
-    gbun, search, page = request.args.get('gbun', 'adult'), request.args.get('search', '').strip(), request.args.get('page', type=int, default=1)
+    raw_gbun = request.args.get('gbun', 'adult')
+    gbun = 'normal' if raw_gbun == 'normal' else 'adult'
+    search, page = request.args.get('search', '').strip(), request.args.get('page', type=int, default=1)
     table = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
     with get_list_db() as con:
         cur = con.cursor()
@@ -1581,7 +1669,18 @@ def run_vacuum():
 
 @webtoon.route("now")
 def now_down():
-    threading.Thread(target=down, args=(request.args.get('compress','1'), request.args.get('cbz','1'), 'True', request.args.get('title'), request.args.get('subtitle'), request.args.get('gbun','adult'))).start()
+    gbun = request.args.get('gbun', 'all')
+    threading.Thread(
+        target=down,
+        args=(
+            request.args.get('compress', '1'),
+            request.args.get('cbz', '1'),
+            'True',
+            request.args.get('title'),
+            request.args.get('subtitle'),
+            gbun,
+        ),
+    ).start()
     return "<script>alert('다운로드 시작'); history.back();</script>"
 
 
@@ -1604,6 +1703,14 @@ def start_sync_route():
 
 @webtoon.route('webtoon_down_start')
 def start_down_route():
-    t_str, gbun = request.args.get('start_time', '*/5 * * * *'), request.args.get('gbun', 'adult')
-    scheduler.add_job(down, trigger=CronTrigger.from_crontab(t_str), id=f"auto_down_{gbun}", args=[request.args.get('compress','1'), request.args.get('cbz','1'), 'True', None, None, gbun], replace_existing=True, max_instances=1)
+    t_str = request.args.get('start_time', '*/5 * * * *')
+    gbun, _, lock_tag = _resolve_gbun_filter(request.args.get('gbun', 'all'))
+    scheduler.add_job(
+        down,
+        trigger=CronTrigger.from_crontab(t_str),
+        id=f"auto_down_{lock_tag}",
+        args=[request.args.get('compress', '1'), request.args.get('cbz', '1'), 'True', None, None, gbun],
+        replace_existing=True,
+        max_instances=1,
+    )
     return redirect(url_for('webtoon.index'))

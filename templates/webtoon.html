@@ -24,19 +24,19 @@
             </tr>
 
             <tr style="height:45px;">
-   <th bgcolor="#f8f9fa" width="160">📦 압축 사용</th>
-<td>
-    <select name="compress" style="width:95%; padding:5px; border-radius:4px;">
-        <option value="1" {% if compress == '1' or not compress %}selected{% endif %}>사용함 (권장)</option>
-        <option value="0" {% if compress == '0' %}selected{% endif %}>사용안함</option>
-    </select>
-</td>
-</tr>
+                <th bgcolor="#f8f9fa" width="160">📦 압축 사용</th>
+                <td>
+                    <select name="compress" style="width:95%; padding:5px; border-radius:4px;">
+                        <option value="1" {% if compress == '1' or not compress %}selected{% endif %}>사용함 (권장)</option>
+                        <option value="0" {% if compress == '0' %}selected{% endif %}>사용안함</option>
+                    </select>
+                </td>
+            </tr>
             <tr style="height:45px;">
                 <th bgcolor="#f8f9fa">📚 CBZ 변환</th>
                 <td>
                     <select name="cbz" style="width:95%; padding:5px; border-radius:4px;">
-                        <option value="1" {% if cbz == '1' %}selected{% endif %}>사용함 (.cbz)</option>
+                        <option value="1" {% if cbz == '1' or not cbz %}selected{% endif %}>사용함 (.cbz)</option>
                         <option value="0" {% if cbz == '0' %}selected{% endif %}>안함 (.zip)</option>
                     </select>
                 </td>
@@ -45,8 +45,9 @@
                 <th bgcolor="#f8f9fa">🎭 웹툰 종류</th>
                 <td>
                     <select name="gbun" style="width:95%; padding:5px; border-radius:4px;">
+                        <option value="all" {% if gbun == 'all' or not gbun %}selected{% endif %}>🌐 전체 (일반 + 성인)</option>
+                        <option value="normal" {% if gbun == 'normal' %}selected{% endif %}>😊 일반 웹툰 (성인 제외)</option>
                         <option value="adult" {% if gbun == 'adult' %}selected{% endif %}>🔞 성인 웹툰</option>
-                        <option value="normal" {% if gbun == 'normal' %}selected{% endif %}>😊 일반 웹툰</option>
                     </select>
                 </td>
             </tr>
