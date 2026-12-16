@@ -1512,6 +1512,25 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 logger.error(f"Lock 파일 제거 실패: {remove_e}")
 
 
+def _build_page_numbers(current_page: int, total_pages: int, window: int = 2) -> list[int | None]:
+    """전체 페이지가 많아도 현재 페이지 주변과 양 끝만 반환합니다. (중간 생략은 None)"""
+    if total_pages <= 1:
+        return [1]
+    pages = {1, total_pages}
+    for p in range(current_page - window, current_page + window + 1):
+        if 1 <= p <= total_pages:
+            pages.add(p)
+    sorted_pages = sorted(pages)
+    result: list[int | None] = []
+    prev = None
+    for p in sorted_pages:
+        if prev is not None and p - prev > 1:
+            result.append(None)
+        result.append(p)
+        prev = p
+    return result
+
+
 # --- [5. 웹 라우트] ---
 @webtoon.route('/')
 def index():
@@ -1590,7 +1609,6 @@ def index_list():
     return render_template('webtoon_list.html', wow=wow, pagination=pagination, gbun=gbun, search=search)
 
 
-
 @webtoon.route('/alim_list')
 def alim_list():
     per_page = 15
@@ -1610,8 +1628,6 @@ def alim_list():
                         SELECT
                             a.TITLE AS TITLE,
                             a.SUBTITLE AS SUBTITLE,
-                            COALESCE(MAX(a.TOTAL_COUNT), 0) AS TOTAL_COUNT,
-                            COUNT(DISTINCT a.WEBTOON_IMAGE_NUMBER) AS CURRENT_COUNT,
                             CASE WHEN s.COMPLETE = 'True' THEN 1 ELSE 0 END AS IS_DONE,
                             CASE WHEN t.SUBTITLE IS NOT NULL THEN 1 ELSE 0 END AS IS_TRAP
                         FROM {table_name} a
@@ -1632,21 +1648,36 @@ def alim_list():
 
             completed_cnt = 0
             failed_cnt = 0
-            all_details = []
+            grouped_map = {}
 
             for r in rows:
                 is_done = int(r["IS_DONE"] or 0) == 1
-                is_trap = int(r["IS_TRAP"] or 0) == 1
-
                 if is_done:
                     completed_cnt += 1
-                else:
-                    failed_cnt += 1
-                    status_label = "트랩 실패/보류" if is_trap else "미완료/실패"
-                    all_details.append({
-                        "TITLE": r["TITLE"],
-                        "STATUS_LABEL": status_label,
-                    })
+                    continue
+
+                failed_cnt += 1
+                is_trap = int(r["IS_TRAP"] or 0) == 1
+                title = r["TITLE"]
+                if title not in grouped_map:
+                    grouped_map[title] = {
+                        "TITLE": title,
+                        "FAIL_CNT": 0,
+                        "TRAP_CNT": 0,
+                    }
+                grouped_map[title]["FAIL_CNT"] += 1
+                if is_trap:
+                    grouped_map[title]["TRAP_CNT"] += 1
+
+            all_details = []
+            for g in grouped_map.values():
+                has_trap = g["TRAP_CNT"] > 0
+                label = f"트랩 보류 ({g['FAIL_CNT']}건)" if has_trap else f"미완료/실패 ({g['FAIL_CNT']}건)"
+                all_details.append({
+                    "TITLE": g["TITLE"],
+                    "STATUS_LABEL": label,
+                    "HAS_TRAP": has_trap,
+                })
 
             total_items = len(all_details)
             total_pages = max(1, (total_items + per_page - 1) // per_page)
@@ -1664,6 +1695,7 @@ def alim_list():
                 "per_page": per_page,
                 "total": total_items,
                 "total_pages": total_pages,
+                "page_numbers": _build_page_numbers(current_page, total_pages, window=2),
             }
             return summary, paged_details, page_info
 
@@ -1682,16 +1714,76 @@ def alim_list():
         )
     except Exception as e:
         logger.error(f"다운로드 현황판 로드 에러: {e}")
+        empty_page = {"page": 1, "per_page": per_page, "total": 0, "total_pages": 1, "page_numbers": [1]}
         return render_template(
             'webtoon_alim_list.html',
             adult=None,
             adult_list=[],
-            adult_page_info={"page": 1, "per_page": per_page, "total": 0, "total_pages": 1},
+            adult_page_info=empty_page,
             normal=None,
             normal_list=[],
-            normal_page_info={"page": 1, "per_page": per_page, "total": 0, "total_pages": 1},
+            normal_page_info=empty_page,
             active_tab=active_tab,
         )
+
+
+@webtoon.route('/alim_untrap_retry', methods=['POST'])
+def alim_untrap_retry():
+    """선택한 제목의 트랩 보류를 해제하고 백그라운드에서 재다운로드를 시작합니다."""
+    gbun = (request.form.get('gbun') or 'adult').strip().lower()
+    if gbun not in ('adult', 'normal'):
+        gbun = 'adult'
+    title = (request.form.get('title') or '').strip()
+    if title:
+        with get_status_db() as con_s:
+            con_s.execute("DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ?", (gbun, title))
+            con_s.commit()
+        threading.Thread(target=down, args=('1', '1', 'True', title, None, gbun)).start()
+    return redirect(url_for(
+        'webtoon.alim_list',
+        tab=gbun,
+        adult_page=request.form.get('adult_page', 1),
+        normal_page=request.form.get('normal_page', 1),
+    ))
+
+
+@webtoon.route('/alim_ignore_title', methods=['POST'])
+def alim_ignore_title():
+    """선택한 제목의 회차들을 완료(무시) 처리해 미완료 목록에서 제외합니다."""
+    gbun = (request.form.get('gbun') or 'adult').strip().lower()
+    if gbun not in ('adult', 'normal'):
+        gbun = 'adult'
+    title = (request.form.get('title') or '').strip()
+    table_name = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
+    is_adult_val = 1 if gbun == 'adult' else 0
+
+    if title:
+        with get_list_db() as con_l:
+            subs = [
+                r["SUBTITLE"]
+                for r in con_l.execute(f"SELECT DISTINCT SUBTITLE FROM {table_name} WHERE TITLE = ?", (title,)).fetchall()
+            ]
+            con_l.execute(
+                "UPDATE EPISODES SET COMPLETE = 'True' WHERE TITLE = ? AND COALESCE(IS_ADULT, 0) = ?",
+                (title, is_adult_val),
+            )
+            con_l.commit()
+
+        with get_status_db() as con_s:
+            con_s.execute("DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ?", (gbun, title))
+            for sub in subs:
+                con_s.execute(
+                    "INSERT OR REPLACE INTO STATUS (TITLE, SUBTITLE, COMPLETE) VALUES (?, ?, 'True')",
+                    (title, sub),
+                )
+            con_s.commit()
+
+    return redirect(url_for(
+        'webtoon.alim_list',
+        tab=gbun,
+        adult_page=request.form.get('adult_page', 1),
+        normal_page=request.form.get('normal_page', 1),
+    ))
 
 
 @webtoon.route('/db_redownload_reset')
