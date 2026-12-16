@@ -1166,14 +1166,44 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
     lock_name = f"copytoon_{lock_tag}.lock"
     DB_DIR = os.path.dirname(STATUS_DB)
     LOCK_FILE = os.path.join(DB_DIR, lock_name)
+    stale_sec = 6 * 3600
 
     if os.path.exists(LOCK_FILE):
-        log_and_print("⚠️ [중복 실행 방지] 이미 다운로드 엔진이 배경에서 가동 중입니다. 새로운 요청을 차단합니다.", "error")
-        return
+        should_remove = False
+        try:
+            age_sec = time.time() - os.path.getmtime(LOCK_FILE)
+            with open(LOCK_FILE, "r", encoding="utf-8") as f:
+                raw_lock = f.read().strip()
+            pid = int(raw_lock.split(":", 1)[0]) if ":" in raw_lock else int(raw_lock)
+            if pid > 0:
+                try:
+                    os.kill(pid, 0)
+                    if age_sec > stale_sec:
+                        should_remove = True
+                except ProcessLookupError:
+                    should_remove = True
+                except PermissionError:
+                    if age_sec > stale_sec:
+                        should_remove = True
+            elif age_sec > stale_sec:
+                should_remove = True
+        except Exception:
+            should_remove = True
+
+        if should_remove:
+            try:
+                os.remove(LOCK_FILE)
+                log_and_print(f"🧹 이전 비정상 종료 Lock 파일 정리 완료: {lock_name}", "warning")
+            except Exception as e:
+                log_and_print(f"⚠️ 기존 Lock 파일 제거 실패 ({lock_name}): {e}", "warning")
+
+        if os.path.exists(LOCK_FILE):
+            log_and_print("⚠️ [중복 실행 방지] 이미 다운로드 엔진이 배경에서 가동 중입니다. 새로운 요청을 차단합니다.", "error")
+            return
 
     try:
-        with open(LOCK_FILE, "w") as f:
-            f.write("running")
+        with open(LOCK_FILE, "w", encoding="utf-8") as f:
+            f.write(f"{os.getpid()}:{int(time.time())}")
     except Exception as e:
         log_and_print(f"❌ Lock 파일 생성 실패: {e}", "error")
         return
