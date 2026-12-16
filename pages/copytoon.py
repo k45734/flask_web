@@ -1247,6 +1247,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 episode_complete_ready = True
                 trap_count = 0
                 failed_count = 0
+                hit_404 = False
 
                 for raw_img_url, img_num in img_list:
                     img_url = resolve_image_url(raw_img_url, active_base_url)
@@ -1274,6 +1275,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             success = True
                     else:
                         max_attempts = 5
+                        img_404_seen = False
                         for attempt in range(max_attempts):
                             if host in host_backoff and host_backoff[host] > 0:
                                 time.sleep(min(host_backoff[host], 5.0))
@@ -1309,19 +1311,23 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                         break
 
                                     success = True
+                                    img_404_seen = False
                                     host_backoff[host] = max(0.0, host_backoff.get(host, 0.0) - 0.25)
                                     time.sleep(0.25)
                                     break
                                 else:
+                                    if r.status_code == 404:
+                                        img_404_seen = True
+                                    else:
+                                        img_404_seen = False
                                     wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                     log_and_print(
                                         f"  - [{item_gbun}] {t_title} - {formatted_sub} "
                                         f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
                                     )
-                                    if r.status_code == 404:
-                                        episode_complete_ready = False
                                     time.sleep(wait_sec)
                             except Exception as e:
+                                img_404_seen = False
                                 err_msg = str(e)
                                 is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
                                 if is_reset:
@@ -1332,6 +1338,9 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
                                 )
                                 time.sleep(wait_sec)
+
+                        if not success and img_404_seen:
+                            hit_404 = True
 
                     if trap_detected:
                         break
@@ -1348,7 +1357,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 ]
 
                 if not episode_complete_ready or failed_count > 0 or trap_count > 0 or len(actual_files) < tar_c:
-                    if trap_count > 0:
+                    if trap_count > 0 or hit_404:
                         with get_status_db() as con_t:
                             con_t.execute(
                                 """
@@ -1364,7 +1373,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             con_t.commit()
                     log_and_print(
                         f"-> [{item_gbun}] {t_title} - {formatted_sub} [미완료 보류] "
-                        f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}"
+                        f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}, 404={int(hit_404)}"
                     )
                     attempted_failed.add((task_is_adult, raw_title, raw_sub))
                     continue
