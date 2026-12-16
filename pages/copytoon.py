@@ -1593,8 +1593,15 @@ def index_list():
 
 @webtoon.route('/alim_list')
 def alim_list():
+    per_page = 15
+    adult_page = request.args.get('adult_page', type=int, default=1)
+    normal_page = request.args.get('normal_page', type=int, default=1)
+    active_tab = request.args.get('tab', 'adult').strip().lower()
+    if active_tab not in ('adult', 'normal'):
+        active_tab = 'adult'
+
     try:
-        def get_db_data(table_name, gbun):
+        def get_db_data(table_name, gbun, page):
             with get_list_db() as con:
                 con.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
                 try:
@@ -1625,47 +1632,66 @@ def alim_list():
 
             completed_cnt = 0
             failed_cnt = 0
-            details = []
+            all_details = []
 
             for r in rows:
                 is_done = int(r["IS_DONE"] or 0) == 1
                 is_trap = int(r["IS_TRAP"] or 0) == 1
-                cur_cnt = int(r["CURRENT_COUNT"] or 0)
-                tot_cnt = int(r["TOTAL_COUNT"] or 0)
 
                 if is_done:
                     completed_cnt += 1
                 else:
                     failed_cnt += 1
                     status_label = "트랩 실패/보류" if is_trap else "미완료/실패"
-                    details.append({
+                    all_details.append({
                         "TITLE": r["TITLE"],
-                        "SUBTITLE": r["SUBTITLE"],
-                        "TOTAL_COUNT": tot_cnt,
-                        "CURRENT_COUNT": cur_cnt,
                         "STATUS_LABEL": status_label,
                     })
+
+            total_items = len(all_details)
+            total_pages = max(1, (total_items + per_page - 1) // per_page)
+            current_page = max(1, min(page, total_pages))
+            start_idx = (current_page - 1) * per_page
+            paged_details = all_details[start_idx:start_idx + per_page]
 
             summary = {
                 "FAILED": failed_cnt,
                 "COMPLETED": completed_cnt,
                 "TOTAL": len(rows),
             }
-            return summary, details
+            page_info = {
+                "page": current_page,
+                "per_page": per_page,
+                "total": total_items,
+                "total_pages": total_pages,
+            }
+            return summary, paged_details, page_info
 
-        adult_sum, adult_list = get_db_data('TOON', 'adult')
-        normal_sum, normal_list = get_db_data('TOON_NORMAL', 'normal')
+        adult_sum, adult_list, adult_page_info = get_db_data('TOON', 'adult', adult_page)
+        normal_sum, normal_list, normal_page_info = get_db_data('TOON_NORMAL', 'normal', normal_page)
 
         return render_template(
             'webtoon_alim_list.html',
             adult=adult_sum,
             adult_list=adult_list,
+            adult_page_info=adult_page_info,
             normal=normal_sum,
             normal_list=normal_list,
+            normal_page_info=normal_page_info,
+            active_tab=active_tab,
         )
     except Exception as e:
         logger.error(f"다운로드 현황판 로드 에러: {e}")
-        return render_template('webtoon_alim_list.html', adult=None, normal=None)
+        return render_template(
+            'webtoon_alim_list.html',
+            adult=None,
+            adult_list=[],
+            adult_page_info={"page": 1, "per_page": per_page, "total": 0, "total_pages": 1},
+            normal=None,
+            normal_list=[],
+            normal_page_info={"page": 1, "per_page": per_page, "total": 0, "total_pages": 1},
+            active_tab=active_tab,
+        )
 
 
 @webtoon.route('/db_redownload_reset')
