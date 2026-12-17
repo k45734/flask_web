@@ -64,8 +64,7 @@
                     <p style="color:gray; font-size:12px; margin-bottom:15px;">※ 0% 배터리의 신이 지켜보고 계십니다. 모든 작업은 백그라운드에서 실행됩니다.</p>
                     
                     <div style="display: grid; grid-template-columns: 1fr 1fr; gap: 10px;">
-                        <input type="submit" value="🚀 수집 스케줄 시작" onclick="this.form.action='webtoon_list_sync';" style="padding:12px; cursor:pointer; background-color: #4caf50; color:white; border:none; border-radius:5px; font-weight:bold;">
-                        <input type="submit" value="📥 다운 스케줄 시작" onclick="this.form.action='webtoon_down_start';" style="padding:12px; cursor:pointer; background-color: #2196f3; color:white; border:none; border-radius:5px; font-weight:bold;">
+                        <input type="submit" value="🚀 수집 및 다운로드 스케줄 시작" onclick="this.form.action='webtoon_list_sync';" style="grid-column: span 2; padding:12px; cursor:pointer; background-color: #4caf50; color:white; border:none; border-radius:5px; font-weight:bold;">
                         
                         <input type="submit" value="⚡ 즉시 다운로드(1회)" onclick="this.form.action='now';" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd; background-color: #fff;">
                         <input type="submit" value="🧹 DB 용량 최적화" onclick="return confirmVacuum(this.form);" style="padding:10px; cursor:pointer; border-radius:5px; border:1px solid #ddd; background-color: #fff;">

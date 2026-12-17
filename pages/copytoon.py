@@ -1,5 +1,5 @@
 ﻿#-*- coding: utf-8 -*-
-import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io, subprocess
+import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io, subprocess, queue
 from xml.etree.ElementTree import Element, SubElement, tostring
 from flask import Blueprint, render_template, request, session, redirect, url_for
 from bs4 import BeautifulSoup as bs
@@ -37,6 +37,7 @@ STATUS_DB = at[0] + '/data/db/webtoon_status.db'
 WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 BOT_TOKEN_FILE = at[0] + '/data/bot_token.json'
+TRAP_SKIP_JSON_FILE = at[0] + '/data/trap_skip_list.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
@@ -90,6 +91,14 @@ DEFAULT_HEADERS = {
 
 os.makedirs(WEBTOON_PATH, exist_ok=True)
 os.makedirs(os.path.dirname(LIST_DB), exist_ok=True)
+
+# --- [병합 직후 즉시 다운로드용 단일 워커 큐] ---
+_INSTANT_QUEUE: queue.Queue = queue.Queue()
+_INSTANT_STATE_LOCK = threading.Lock()
+_INSTANT_PENDING_KEYS: set[tuple[int, str, str]] = set()
+_INSTANT_ACTIVE_KEY: tuple[int, str, str] | None = None
+_INSTANT_WORKER_THREAD: threading.Thread | None = None
+_INSTANT_OPTIONS = {"compress": "1", "cbz": "1", "gbun": "all"}
 
 
 def log_and_print(msg, level="info"):
@@ -151,6 +160,193 @@ def _resolve_gbun_filter(gbun: str | None) -> tuple[str, list[int], str]:
     if g == "normal":
         return "normal", [0], "normal"
     return "all", [0, 1], "all"
+
+
+def _cleanup_stale_lock_file(lock_file: str, stale_sec: int = 6 * 3600) -> bool:
+    """죽은 PID이거나 오래된 Lock 파일을 정리하고, 현재 활성 Lock이 남아 있는지 반환합니다."""
+    if not os.path.exists(lock_file):
+        return False
+
+    should_remove = False
+    try:
+        age_sec = time.time() - os.path.getmtime(lock_file)
+        with open(lock_file, "r", encoding="utf-8") as f:
+            raw_lock = f.read().strip()
+        pid = int(raw_lock.split(":", 1)[0]) if ":" in raw_lock else int(raw_lock)
+        if pid > 0:
+            try:
+                os.kill(pid, 0)
+                if age_sec > stale_sec:
+                    should_remove = True
+            except ProcessLookupError:
+                should_remove = True
+            except PermissionError:
+                if age_sec > stale_sec:
+                    should_remove = True
+        elif age_sec > stale_sec:
+            should_remove = True
+    except Exception:
+        should_remove = True
+
+    if should_remove:
+        try:
+            os.remove(lock_file)
+            log_and_print(f"🧹 이전 비정상 종료 Lock 파일 정리 완료: {os.path.basename(lock_file)}", "warning")
+        except Exception as e:
+            log_and_print(f"⚠️ 기존 Lock 파일 제거 실패 ({os.path.basename(lock_file)}): {e}", "warning")
+
+    return os.path.exists(lock_file)
+
+
+def _is_any_down_lock_active(target_gbun: str | None = None) -> bool:
+    """대상 구분과 겹칠 수 있는 다운로드 Lock 파일이 현재 살아 있는지 확인합니다."""
+    db_dir = os.path.dirname(STATUS_DB)
+    g = str(target_gbun or "all").strip().lower()
+    if g == "normal":
+        tags = ("normal", "all")
+    elif g == "adult":
+        tags = ("adult", "all")
+    else:
+        tags = ("all", "normal", "adult")
+
+    for tag in tags:
+        lock_file = os.path.join(db_dir, f"copytoon_{tag}.lock")
+        if _cleanup_stale_lock_file(lock_file):
+            return True
+    return False
+
+
+def update_instant_download_options(compress: str | None = None, cbz: str | None = None, gbun: str | None = None):
+    """수집 스케줄 시작 시 전달된 압축/CBZ/구분 옵션을 갱신합니다."""
+    with _INSTANT_STATE_LOCK:
+        if compress is not None and str(compress).strip() in ("0", "1"):
+            _INSTANT_OPTIONS["compress"] = str(compress).strip()
+        if cbz is not None and str(cbz).strip() in ("0", "1"):
+            _INSTANT_OPTIONS["cbz"] = str(cbz).strip()
+        if gbun is not None and str(gbun).strip().lower() in ("all", "normal", "adult"):
+            _INSTANT_OPTIONS["gbun"] = str(gbun).strip().lower()
+
+
+def _is_episode_already_done_or_skipped(is_adult: int, title: str, subtitle: str) -> bool:
+    """이미 완료되었거나 TRAP_SKIP에 등록된 회차인지 확인합니다."""
+    ep_type = "adult" if int(is_adult) == 1 else "normal"
+    try:
+        with get_status_db() as con_s:
+            done_row = con_s.execute(
+                "SELECT COMPLETE FROM STATUS WHERE TITLE = ? AND SUBTITLE = ?",
+                (title, subtitle),
+            ).fetchone()
+            if done_row and str(done_row["COMPLETE"] or "").strip() == "True":
+                return True
+
+            trap_row = con_s.execute(
+                "SELECT 1 FROM TRAP_SKIP WHERE TITLE = ? AND SUBTITLE = ? "
+                "AND (COALESCE(IS_ADULT, CASE WHEN LOWER(COALESCE(GBUN, '')) = 'adult' THEN 1 ELSE 0 END) = ? "
+                "OR LOWER(COALESCE(GBUN, '')) = ?) LIMIT 1",
+                (title, subtitle, int(is_adult), ep_type),
+            ).fetchone()
+            if trap_row:
+                return True
+    except Exception as e:
+        logger.warning(f"회차 완료/보류 상태 확인 실패 ({title} - {subtitle}): {e}")
+    return False
+
+
+def _instant_download_worker():
+    """병합 완료된 미완료 회차를 중복 없이 1건씩 순차 다운로드하는 단일 워커"""
+    global _INSTANT_ACTIVE_KEY
+    while True:
+        item = _INSTANT_QUEUE.get()
+        try:
+            if item is None:
+                break
+
+            is_adult, title, subtitle = item
+            key = (int(is_adult), str(title), str(subtitle))
+
+            with _INSTANT_STATE_LOCK:
+                _INSTANT_PENDING_KEYS.discard(key)
+                if _INSTANT_ACTIVE_KEY == key:
+                    continue
+                _INSTANT_ACTIVE_KEY = key
+                opts = dict(_INSTANT_OPTIONS)
+
+            try:
+                if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
+                    log_and_print(f"   ⏭️ [즉시 다운로드 스킵] 이미 완료 또는 보류된 회차: {key[1]} - {key[2]}")
+                    continue
+
+                item_gbun = "adult" if key[0] == 1 else "normal"
+                target_gbun = opts.get("gbun") if opts.get("gbun") in ("all", "normal", "adult") else item_gbun
+                if target_gbun != "all" and target_gbun != item_gbun:
+                    target_gbun = item_gbun
+
+                # 다른 다운로드 작업(수동 /now, 트랩 재시도 등)과 겹치지 않도록 대기 후 확인
+                wait_deadline = time.time() + 180
+                while _is_any_down_lock_active(target_gbun) and time.time() < wait_deadline:
+                    if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
+                        break
+                    time.sleep(1.5)
+
+                if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
+                    log_and_print(f"   ⏭️ [즉시 다운로드 스킵] 대기 중 다른 경로로 완료/보류됨: {key[1]} - {key[2]}")
+                    continue
+
+                if _is_any_down_lock_active(target_gbun):
+                    log_and_print(f"   ⏳ [즉시 다운로드 보류] 다른 다운로드 Lock 점유 중으로 다음 기회에 처리: {key[1]} - {key[2]}", "warning")
+                    continue
+
+                log_and_print(f"   ⚡ [병합 완료 -> 즉시 다운로드] {key[1]} - {key[2]} (IS_ADULT={key[0]})")
+                down(
+                    opts.get("compress", "1"),
+                    opts.get("cbz", "1"),
+                    "True",
+                    key[1],
+                    key[2],
+                    target_gbun,
+                )
+            finally:
+                with _INSTANT_STATE_LOCK:
+                    if _INSTANT_ACTIVE_KEY == key:
+                        _INSTANT_ACTIVE_KEY = None
+        except Exception as e:
+            logger.error(f"즉시 다운로드 워커 오류: {e}")
+        finally:
+            _INSTANT_QUEUE.task_done()
+
+
+def _ensure_instant_worker_started():
+    """단일 즉시 다운로드 워커 스레드가 살아 있도록 보장합니다."""
+    global _INSTANT_WORKER_THREAD
+    with _INSTANT_STATE_LOCK:
+        if _INSTANT_WORKER_THREAD is None or not _INSTANT_WORKER_THREAD.is_alive():
+            _INSTANT_WORKER_THREAD = threading.Thread(
+                target=_instant_download_worker,
+                name="WebtoonInstantDownloadWorker",
+                daemon=True,
+            )
+            _INSTANT_WORKER_THREAD.start()
+
+
+def enqueue_merged_episode_download(is_adult: int, title: str, subtitle: str):
+    """병합 저장이 끝난 미완료 회차를 중복 키 방지 후 단일 다운로드 워커 큐에 적재합니다."""
+    clean_title = str(title or "").strip()
+    clean_sub = str(subtitle or "").strip()
+    if not clean_title or not clean_sub:
+        return
+
+    key = (_parse_is_adult(is_adult), clean_title, clean_sub)
+    if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
+        return
+
+    _ensure_instant_worker_started()
+
+    with _INSTANT_STATE_LOCK:
+        if key == _INSTANT_ACTIVE_KEY or key in _INSTANT_PENDING_KEYS:
+            log_and_print(f"   🔒 [중복 다운로드 차단] 이미 대기/실행 중인 회차: {clean_title} - {clean_sub}")
+            return
+        _INSTANT_PENDING_KEYS.add(key)
+        _INSTANT_QUEUE.put(key)
 
 
 def load_bot_token_from_file(token_file: str = BOT_TOKEN_FILE) -> str:
@@ -219,6 +415,42 @@ def sync_bot_token_between_file_and_db(token_file: str = BOT_TOKEN_FILE) -> str:
         return db_token
 
     return ""
+
+
+def export_trap_skip_to_json(json_path: str = TRAP_SKIP_JSON_FILE):
+    """TRAP_SKIP 테이블의 현재 목록을 JSON 파일로 실시간 동기화합니다."""
+    try:
+        with get_status_db() as con_t:
+            rows = con_t.execute(
+                """
+                SELECT GBUN, TITLE, SUBTITLE, BLOCKED_CHG_COUNT, IS_ADULT, UPDATED_AT
+                FROM TRAP_SKIP
+                ORDER BY UPDATED_AT DESC, TITLE ASC, SUBTITLE ASC
+                """
+            ).fetchall()
+
+        data = [
+            {
+                "gbun": r["GBUN"],
+                "title": r["TITLE"],
+                "subtitle": r["SUBTITLE"],
+                "blocked_chg_count": r["BLOCKED_CHG_COUNT"],
+                "is_adult": r["IS_ADULT"],
+                "updated_at": r["UPDATED_AT"],
+            }
+            for r in rows
+        ]
+
+        parent_dir = os.path.dirname(json_path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        tmp_path = json_path + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, json_path)
+    except Exception as e:
+        logger.warning(f"TRAP_SKIP JSON 동기화 실패 ({json_path}): {e}")
 
 
 def compute_dhash_hex(image_path: str) -> str | None:
@@ -395,7 +627,7 @@ def get_status_db():
 
 
 def _clear_trap_skip(ep_type: str, title: str, subtitle: str):
-    """회차가 갱신/수정될 때 TRAP_SKIP에서 해당 (GBUN, TITLE, SUBTITLE) 항목을 제거합니다."""
+    """회차가 갱신/수정될 때 TRAP_SKIP에서 해당 (GBUN, TITLE, SUBTITLE) 항목을 제거하고 JSON을 갱신합니다."""
     try:
         with get_status_db() as con_t:
             con_t.execute(
@@ -403,6 +635,7 @@ def _clear_trap_skip(ep_type: str, title: str, subtitle: str):
                 (ep_type, title, subtitle),
             )
             con_t.commit()
+        export_trap_skip_to_json()
     except Exception as e:
         logger.warning(f"TRAP_SKIP 삭제 실패 ({ep_type} / {title} / {subtitle}): {e}")
 
@@ -516,7 +749,7 @@ def _upsert_episode_record(
 ) -> tuple[bool, int]:
     """
     DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
-    wt_day가 없으면 저장하지 않으며, 갱신된 회차는 TRAP_SKIP에서도 제거해 재다운로드 대상이 되게 합니다.
+    wt_day가 없으면 저장하지 않으며, 갱신된 회차는 TRAP_SKIP에서도 제거해 미완료 재시도 대상이 되게 합니다.
     반환: (updated, img_count)
     """
     parsed_day = _parse_wt_day(wt_day)
@@ -702,7 +935,8 @@ def process_chunk_message(msg_text: str) -> str | None:
 
 
 def tel_send_message(dummy=None):
-    """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신"""
+    """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신하고 병합된 미완료 회차를 다운로드 큐에 전달"""
+    _ensure_instant_worker_started()
     log_and_print("=== 텔레그램 데이터 동기화 엔진 가동 ===")
 
     token = sync_bot_token_between_file_and_db()
@@ -766,8 +1000,7 @@ def tel_send_message(dummy=None):
 def decode_and_save_to_db(msg_text: str):
     """
     DATA_Z 페이로드를 해독해 EPISODES(JSON) 및 SERIES_META에 저장합니다.
-    - 반드시 유효한 wt_day(0~6)가 포함된 신형 dict 포맷만 처리하며,
-      wt_day가 없는 구형 DATA_Z 패키지는 처리하지 않고 스킵합니다.
+    병합 완료된 미완료 회차만 중복 없이 즉시 다운로드 큐에 적재합니다.
     """
     try:
         payload = decode_data_z_message(msg_text)
@@ -967,6 +1200,7 @@ def decode_and_save_to_db(msg_text: str):
                 f"      ✨ [{ep_type}] {title} > {subtitle} 병합 저장 완료 "
                 f"({saved_count}/{total_img_count}장, {expected_total}파트, wt_day={incoming_wt_day}, is_adult={is_adult}, chg={incoming_change_count})"
             )
+            enqueue_merged_episode_download(is_adult=is_adult, title=title, subtitle=subtitle)
         return True
 
     except Exception as e:
@@ -1166,40 +1400,10 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
     lock_name = f"copytoon_{lock_tag}.lock"
     DB_DIR = os.path.dirname(STATUS_DB)
     LOCK_FILE = os.path.join(DB_DIR, lock_name)
-    stale_sec = 6 * 3600
 
-    if os.path.exists(LOCK_FILE):
-        should_remove = False
-        try:
-            age_sec = time.time() - os.path.getmtime(LOCK_FILE)
-            with open(LOCK_FILE, "r", encoding="utf-8") as f:
-                raw_lock = f.read().strip()
-            pid = int(raw_lock.split(":", 1)[0]) if ":" in raw_lock else int(raw_lock)
-            if pid > 0:
-                try:
-                    os.kill(pid, 0)
-                    if age_sec > stale_sec:
-                        should_remove = True
-                except ProcessLookupError:
-                    should_remove = True
-                except PermissionError:
-                    if age_sec > stale_sec:
-                        should_remove = True
-            elif age_sec > stale_sec:
-                should_remove = True
-        except Exception:
-            should_remove = True
-
-        if should_remove:
-            try:
-                os.remove(LOCK_FILE)
-                log_and_print(f"🧹 이전 비정상 종료 Lock 파일 정리 완료: {lock_name}", "warning")
-            except Exception as e:
-                log_and_print(f"⚠️ 기존 Lock 파일 제거 실패 ({lock_name}): {e}", "warning")
-
-        if os.path.exists(LOCK_FILE):
-            log_and_print("⚠️ [중복 실행 방지] 이미 다운로드 엔진이 배경에서 가동 중입니다. 새로운 요청을 차단합니다.", "error")
-            return
+    if _is_any_down_lock_active(norm_gbun):
+        log_and_print("⚠️ [중복 실행 방지] 이미 다운로드 엔진이 배경에서 가동 중입니다. 새로운 요청을 차단합니다.", "error")
+        return
 
     try:
         with open(LOCK_FILE, "w", encoding="utf-8") as f:
@@ -1401,6 +1605,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                 (item_gbun, raw_title, raw_sub, int(chg_cnt or 0), task_is_adult, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
                             )
                             con_t.commit()
+                        export_trap_skip_to_json()
                     log_and_print(
                         f"-> [{item_gbun}] {t_title} - {formatted_sub} [미완료 보류] "
                         f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}, 404={int(hit_404)}"
@@ -1577,7 +1782,16 @@ def index():
         return redirect(url_for('main.index'))
     bot_token = sync_bot_token_between_file_and_db()
     chat_id = get_config('chat_id')
-    return render_template('webtoon.html', gbun='all', bot_token=bot_token, chat_id=chat_id)
+    with _INSTANT_STATE_LOCK:
+        cur_opts = dict(_INSTANT_OPTIONS)
+    return render_template(
+        'webtoon.html',
+        gbun=cur_opts.get('gbun', 'all'),
+        compress=cur_opts.get('compress', '1'),
+        cbz=cur_opts.get('cbz', '1'),
+        bot_token=bot_token,
+        chat_id=chat_id,
+    )
 
 
 @webtoon.route('index_list')
@@ -1777,6 +1991,7 @@ def alim_untrap_retry():
         with get_status_db() as con_s:
             con_s.execute("DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ?", (gbun, title))
             con_s.commit()
+        export_trap_skip_to_json()
         threading.Thread(target=down, args=('1', '1', 'True', title, None, gbun)).start()
     return redirect(url_for(
         'webtoon.alim_list',
@@ -1816,6 +2031,7 @@ def alim_ignore_title():
                     (title, sub),
                 )
             con_s.commit()
+        export_trap_skip_to_json()
 
     return redirect(url_for(
         'webtoon.alim_list',
@@ -1840,7 +2056,6 @@ def db_redownload_reset():
 
 
 @webtoon.route('/db_list_reset')
-@webtoon.route('db_list_reset')
 def db_list_reset():
     with get_status_db() as con:
         con.execute(
@@ -1878,6 +2093,10 @@ def now_down():
 def start_sync_route():
     bot_token = request.args.get('bot_token')
     chat_id = request.args.get('chat_id')
+    compress = request.args.get('compress', '1')
+    cbz = request.args.get('cbz', '1')
+    gbun = request.args.get('gbun', 'all')
+
     if bot_token and bot_token.strip():
         clean_token = bot_token.strip()
         set_config('bot_token', clean_token)
@@ -1885,21 +2104,23 @@ def start_sync_route():
     if chat_id:
         set_config('chat_id', chat_id)
 
-    t_str = request.args.get('start_time', '*/5 * * * *')
-    scheduler.add_job(tel_send_message, trigger=CronTrigger.from_crontab(t_str),
-                      id='webtoon_list_sync', args=[None], replace_existing=True)
-    return redirect(url_for('webtoon.index'))
+    update_instant_download_options(compress=compress, cbz=cbz, gbun=gbun)
+    _ensure_instant_worker_started()
 
+    # 기존 별도 다운 스케줄 잡이 남아 있다면 정리
+    for stale_id in ("auto_down_all", "auto_down_normal", "auto_down_adult"):
+        try:
+            if scheduler.get_job(stale_id):
+                scheduler.remove_job(stale_id)
+        except Exception:
+            pass
 
-@webtoon.route('webtoon_down_start')
-def start_down_route():
     t_str = request.args.get('start_time', '*/5 * * * *')
-    gbun, _, lock_tag = _resolve_gbun_filter(request.args.get('gbun', 'all'))
     scheduler.add_job(
-        down,
+        tel_send_message,
         trigger=CronTrigger.from_crontab(t_str),
-        id=f"auto_down_{lock_tag}",
-        args=[request.args.get('compress', '1'), request.args.get('cbz', '1'), 'True', None, None, gbun],
+        id='webtoon_list_sync',
+        args=[None],
         replace_existing=True,
         max_instances=1,
     )
