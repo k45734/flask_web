@@ -252,33 +252,22 @@ def update_instant_download_options(compress: str | None = None, cbz: str | None
             _INSTANT_OPTIONS["gbun"] = str(gbun).strip().lower()
 
 
-def _is_episode_already_done_or_skipped(is_adult: int, title: str, subtitle: str) -> bool:
-    """이미 완료되었거나 TRAP_SKIP에 등록된 회차인지 확인합니다."""
-    ep_type = "adult" if int(is_adult) == 1 else "normal"
+def _is_episode_already_done(is_adult: int, title: str, subtitle: str) -> bool:
+    """이미 완료(STATUS.COMPLETE == 'True')된 회차인지 확인합니다."""
     try:
         with get_status_db() as con_s:
             done_row = con_s.execute(
                 "SELECT COMPLETE FROM STATUS WHERE TITLE = ? AND SUBTITLE = ?",
                 (title, subtitle),
             ).fetchone()
-            if done_row and str(done_row["COMPLETE"] or "").strip() == "True":
-                return True
-
-            trap_row = con_s.execute(
-                "SELECT 1 FROM TRAP_SKIP WHERE TITLE = ? AND SUBTITLE = ? "
-                "AND (COALESCE(IS_ADULT, CASE WHEN LOWER(COALESCE(GBUN, '')) = 'adult' THEN 1 ELSE 0 END) = ? "
-                "OR LOWER(COALESCE(GBUN, '')) = ?) LIMIT 1",
-                (title, subtitle, int(is_adult), ep_type),
-            ).fetchone()
-            if trap_row:
-                return True
+            return bool(done_row and str(done_row["COMPLETE"] or "").strip() == "True")
     except Exception as e:
-        logger.warning(f"회차 완료/보류 상태 확인 실패 ({title} - {subtitle}): {e}")
-    return False
+        logger.warning(f"회차 완료 상태 확인 실패 ({title} - {subtitle}): {e}")
+        return False
 
 
 def _instant_download_worker():
-    """병합 완료된 미완료 회차를 중복 없이 1건씩 순차 다운로드하는 단일 워커"""
+    """큐에서 꺼낸 회차를 대기 시간 제한 없이 1건씩 순차 다운로드하는 단일 워커"""
     global _INSTANT_ACTIVE_KEY
     while True:
         item = _INSTANT_QUEUE.get()
@@ -297,8 +286,8 @@ def _instant_download_worker():
                 opts = dict(_INSTANT_OPTIONS)
 
             try:
-                if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
-                    log_and_print(f"   ⏭️ [즉시 다운로드 스킵] 이미 완료 또는 보류된 회차: {key[1]} - {key[2]}")
+                if _is_episode_already_done(key[0], key[1], key[2]):
+                    log_and_print(f"   ⏭️ [즉시 다운로드 스킵] 이미 완료된 회차: {key[1]} - {key[2]}")
                     continue
 
                 item_gbun = "adult" if key[0] == 1 else "normal"
@@ -306,22 +295,7 @@ def _instant_download_worker():
                 if target_gbun != "all" and target_gbun != item_gbun:
                     target_gbun = item_gbun
 
-                # 다른 다운로드 작업(수동 /now, 트랩 재시도 등)과 겹치지 않도록 대기 후 확인
-                wait_deadline = time.time() + 180
-                while _is_any_down_lock_active(target_gbun) and time.time() < wait_deadline:
-                    if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
-                        break
-                    time.sleep(1.5)
-
-                if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
-                    log_and_print(f"   ⏭️ [즉시 다운로드 스킵] 대기 중 다른 경로로 완료/보류됨: {key[1]} - {key[2]}")
-                    continue
-
-                if _is_any_down_lock_active(target_gbun):
-                    log_and_print(f"   ⏳ [즉시 다운로드 보류] 다른 다운로드 Lock 점유 중으로 다음 기회에 처리: {key[1]} - {key[2]}", "warning")
-                    continue
-
-                log_and_print(f"   ⚡ [병합 완료 -> 즉시 다운로드] {key[1]} - {key[2]} (IS_ADULT={key[0]})")
+                log_and_print(f"   ⚡ [수신 -> 즉시 다운로드] {key[1]} - {key[2]} (IS_ADULT={key[0]})")
                 down(
                     opts.get("compress", "1"),
                     opts.get("cbz", "1"),
@@ -354,21 +328,22 @@ def _ensure_instant_worker_started():
 
 
 def enqueue_merged_episode_download(is_adult: int, title: str, subtitle: str):
-    """병합 저장이 끝난 미완료 회차를 중복 키 방지 후 단일 다운로드 워커 큐에 적재합니다."""
+    """병합 완료된 미완료 회차를 중복 키 방지 후 단일 다운로드 워커 큐에 적재합니다."""
     clean_title = str(title or "").strip()
     clean_sub = str(subtitle or "").strip()
     if not clean_title or not clean_sub:
         return
 
     key = (_parse_is_adult(is_adult), clean_title, clean_sub)
-    if _is_episode_already_done_or_skipped(key[0], key[1], key[2]):
+    if _is_episode_already_done(key[0], key[1], key[2]):
         return
 
+    _clear_trap_skip("adult" if key[0] == 1 else "normal", clean_title, clean_sub)
     _ensure_instant_worker_started()
 
     with _INSTANT_STATE_LOCK:
         if key == _INSTANT_ACTIVE_KEY or key in _INSTANT_PENDING_KEYS:
-            log_and_print(f"   🔒 [중복 다운로드 차단] 이미 대기/실행 중인 회차: {clean_title} - {clean_sub}")
+            log_and_print(f"   🔒 [중복 다운로드 무시] 이미 큐에 있음: {clean_title} - {clean_sub}")
             return
         _INSTANT_PENDING_KEYS.add(key)
         _INSTANT_QUEUE.put(key)
@@ -652,7 +627,7 @@ def get_status_db():
 
 
 def _clear_trap_skip(ep_type: str, title: str, subtitle: str):
-    """회차가 갱신/수정될 때 TRAP_SKIP에서 해당 (GBUN, TITLE, SUBTITLE) 항목을 제거하고 JSON을 갱신합니다."""
+    """회차가 갱신/재시도될 때 TRAP_SKIP에서 해당 (GBUN, TITLE, SUBTITLE) 항목을 제거하고 JSON을 갱신합니다."""
     try:
         with get_status_db() as con_t:
             con_t.execute(
@@ -693,49 +668,6 @@ def _parse_change_count(raw_val) -> int | None:
         return None
 
 
-def _should_update_episode(
-    con,
-    ep_type: str,
-    series_key: str,
-    subtitle: str,
-    incoming_change_count: int | None,
-    incoming_wt_day: int | None = None,
-    incoming_is_adult: int | None = None,
-) -> tuple[bool, int | None, str]:
-    """
-    기존 EPISODES 행의 TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT와 비교해 갱신 여부를 판단합니다.
-    """
-    row = con.execute(
-        "SELECT TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT FROM EPISODES "
-        "WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
-        (ep_type, series_key, subtitle),
-    ).fetchone()
-
-    if row is None:
-        return True, None, "신규 회차"
-
-    existing_count = _parse_change_count(row["TOON_IMG_CHANGE_COUNT"])
-    if existing_count is None:
-        existing_count = 0
-
-    existing_wt_day = _parse_wt_day(row["WT_DAY"])
-    existing_is_adult = _parse_is_adult(row["IS_ADULT"], ep_type)
-
-    if incoming_change_count is None:
-        return True, existing_count, "변경 카운트 필드 없음(기존 호환 갱신)"
-
-    if incoming_change_count > existing_count:
-        return True, existing_count, f"변경 카운트 증가 ({existing_count} -> {incoming_change_count})"
-
-    if incoming_wt_day is not None and existing_wt_day != incoming_wt_day:
-        return True, existing_count, f"요일 변경 ({existing_wt_day} -> {incoming_wt_day})"
-
-    if incoming_is_adult is not None and existing_is_adult != incoming_is_adult:
-        return True, existing_count, f"성인여부 변경 ({existing_is_adult} -> {incoming_is_adult})"
-
-    return False, existing_count, f"변경 카운트 미증가 ({existing_count} >= {incoming_change_count})"
-
-
 def _sync_flat_rows(con, ep_type: str, title: str, subtitle: str, images: list[dict]):
     """기존 down() / 화면 쿼리 호환을 위해 TOON / TOON_NORMAL 행도 함께 동기화합니다."""
     target_table = "TOON" if ep_type == "adult" else "TOON_NORMAL"
@@ -773,8 +705,7 @@ def _upsert_episode_record(
     is_adult: int | None = None,
 ) -> tuple[bool, int]:
     """
-    DATA_Z 기준 회차(EPISODES)를 조건부 갱신하고 평탄화 테이블도 동기화합니다.
-    wt_day가 없으면 저장하지 않으며, 갱신된 회차는 TRAP_SKIP에서도 제거해 미완료 재시도 대상이 되게 합니다.
+    DATA_Z 기준 회차(EPISODES)를 저장/갱신하고 평탄화 테이블도 동기화합니다.
     반환: (updated, img_count)
     """
     parsed_day = _parse_wt_day(wt_day)
@@ -784,19 +715,6 @@ def _upsert_episode_record(
 
     adult_flag = _parse_is_adult(is_adult, ep_type)
     normalized_type = "adult" if adult_flag == 1 else "normal"
-
-    should_update, existing_count, reason = _should_update_episode(
-        con=con,
-        ep_type=normalized_type,
-        series_key=series_key,
-        subtitle=subtitle,
-        incoming_change_count=toon_img_change_count,
-        incoming_wt_day=parsed_day,
-        incoming_is_adult=adult_flag,
-    )
-    if not should_update:
-        log_and_print(f"      ⏭️ [{normalized_type}] {title} > {subtitle} 업데이트 스킵 ({reason})")
-        return False, 0
 
     ts = now_str or datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     normalized_imgs = []
@@ -824,11 +742,20 @@ def _upsert_episode_record(
     normalized_imgs.sort(key=lambda x: int(re.search(r"(\d+)", str(x["num"])).group(1)))
     img_count = len(normalized_imgs)
     images_json = json.dumps(normalized_imgs, ensure_ascii=False)
+
+    existing_row = con.execute(
+        "SELECT TOON_IMG_CHANGE_COUNT, COMPLETE FROM EPISODES "
+        "WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
+        (normalized_type, series_key, subtitle),
+    ).fetchone()
+    existing_count = _parse_change_count(existing_row["TOON_IMG_CHANGE_COUNT"]) if existing_row else 0
+    existing_complete = str(existing_row["COMPLETE"] or "").strip() if existing_row else "False"
     effective_change_count = (
         toon_img_change_count
         if toon_img_change_count is not None
         else (existing_count if existing_count is not None else 0)
     )
+    keep_complete = "True" if existing_complete == "True" else "False"
 
     con.execute(
         """
@@ -836,21 +763,23 @@ def _upsert_episode_record(
             EP_TYPE, SERIES_KEY, TITLE, SUBTITLE, SITE, EP_URL,
             IMAGES_JSON, IMG_COUNT, TOON_IMG_CHANGE_COUNT, WT_DAY, IS_ADULT, COMPLETE, UPDATED_AT
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'False', ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(EP_TYPE, SERIES_KEY, SUBTITLE) DO UPDATE SET
             TITLE = EXCLUDED.TITLE,
             SITE = COALESCE(EXCLUDED.SITE, EPISODES.SITE),
             EP_URL = COALESCE(EXCLUDED.EP_URL, EPISODES.EP_URL),
             IMAGES_JSON = EXCLUDED.IMAGES_JSON,
             IMG_COUNT = EXCLUDED.IMG_COUNT,
-            TOON_IMG_CHANGE_COUNT = EXCLUDED.TOON_IMG_CHANGE_COUNT,
+            TOON_IMG_CHANGE_COUNT = MAX(COALESCE(EPISODES.TOON_IMG_CHANGE_COUNT, 0), COALESCE(EXCLUDED.TOON_IMG_CHANGE_COUNT, 0)),
             WT_DAY = CASE
-                WHEN EXCLUDED.WT_DAY IS NOT NULL AND (EPISODES.WT_DAY IS NULL OR EPISODES.WT_DAY != EXCLUDED.WT_DAY)
-                THEN EXCLUDED.WT_DAY
+                WHEN EXCLUDED.WT_DAY IS NOT NULL THEN EXCLUDED.WT_DAY
                 ELSE EPISODES.WT_DAY
             END,
             IS_ADULT = EXCLUDED.IS_ADULT,
-            COMPLETE = 'False',
+            COMPLETE = CASE
+                WHEN EPISODES.COMPLETE = 'True' THEN 'True'
+                ELSE 'False'
+            END,
             UPDATED_AT = EXCLUDED.UPDATED_AT
         """,
         (
@@ -865,11 +794,11 @@ def _upsert_episode_record(
             effective_change_count,
             parsed_day,
             adult_flag,
+            keep_complete,
             ts,
         ),
     )
     _sync_flat_rows(con, normalized_type, title, subtitle, normalized_imgs)
-    _clear_trap_skip(normalized_type, title, subtitle)
     return True, img_count
 
 
@@ -1025,7 +954,7 @@ def tel_send_message(dummy=None):
 def decode_and_save_to_db(msg_text: str):
     """
     DATA_Z 페이로드를 해독해 EPISODES(JSON) 및 SERIES_META에 저장합니다.
-    병합 완료된 미완료 회차만 중복 없이 즉시 다운로드 큐에 적재합니다.
+    변경 카운트 미증가나 이전 트랩 이력이 있어도 미완료 회차라면 병합 후 즉시 다운로드 큐에 적재합니다.
     """
     try:
         payload = decode_data_z_message(msg_text)
@@ -1111,24 +1040,6 @@ def decode_and_save_to_db(msg_text: str):
                     now_str,
                 ),
             )
-
-            should_update, _, skip_reason = _should_update_episode(
-                con=con,
-                ep_type=ep_type,
-                series_key=series_key,
-                subtitle=subtitle,
-                incoming_change_count=incoming_change_count,
-                incoming_wt_day=incoming_wt_day,
-                incoming_is_adult=is_adult,
-            )
-            if not should_update:
-                con.execute(
-                    "DELETE FROM EPISODE_PARTS WHERE EP_TYPE = ? AND SERIES_KEY = ? AND SUBTITLE = ?",
-                    (ep_type, series_key, subtitle),
-                )
-                con.commit()
-                log_and_print(f"      ⏭️ [{ep_type}] {title} > {subtitle} 수신 스킵 ({skip_reason})")
-                return True
 
             con.execute(
                 """
@@ -1332,13 +1243,6 @@ def _load_download_tasks(
             f"WHERE COALESCE(e.IS_ADULT, CASE WHEN LOWER(COALESCE(e.EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) IN ({adult_placeholders}) "
             "AND (s.COMPLETE IS NULL OR s.COMPLETE != 'True') AND e.IMG_COUNT > 0 "
             "AND e.WT_DAY IS NOT NULL "
-            "AND NOT EXISTS ("
-            "  SELECT 1 FROM s_db.TRAP_SKIP t "
-            "  WHERE t.TITLE = e.TITLE AND t.SUBTITLE = e.SUBTITLE "
-            "  AND (COALESCE(t.IS_ADULT, CASE WHEN LOWER(COALESCE(t.GBUN, '')) = 'adult' THEN 1 ELSE 0 END) = "
-            "       COALESCE(e.IS_ADULT, CASE WHEN LOWER(COALESCE(e.EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) "
-            "       OR LOWER(COALESCE(t.GBUN, '')) = LOWER(COALESCE(e.EP_TYPE, '')))"
-            ")"
         )
         ep_params: list = list(allowed_adult_flags)
         if today_only:
@@ -1489,6 +1393,11 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
             formatted_sub = format_subtitle(t_sub_clean)
 
             try:
+                if _is_episode_already_done(task_is_adult, raw_title, raw_sub):
+                    log_and_print(f"   ⏭️ [{item_gbun}] {t_title} - {formatted_sub} 이미 완료되어 스킵")
+                    attempted_failed.add((task_is_adult, raw_title, raw_sub))
+                    continue
+
                 log_and_print(f"작업 시작 : {t_title_clean} - {formatted_sub} (IS_ADULT={task_is_adult}/{item_gbun}, wt_day={task_wt_day}, chg={chg_cnt})")
 
                 cur_c = len(img_list)
@@ -1745,7 +1654,9 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 if is_compression_success:
                     with get_status_db() as con_s:
                         con_s.execute("INSERT OR REPLACE INTO STATUS (TITLE, SUBTITLE, COMPLETE) VALUES (?,?,?)", (raw_title, raw_sub, 'True'))
+                        con_s.execute("DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ? AND SUBTITLE = ?", (item_gbun, raw_title, raw_sub))
                         con_s.commit()
+                    export_trap_skip_to_json()
                     with get_list_db() as con_done:
                         con_done.execute(
                             "UPDATE EPISODES SET COMPLETE = 'True' "
@@ -1977,10 +1888,9 @@ def alim_list():
             for g in grouped_map.values():
                 has_trap = g["TRAP_CNT"] > 0
                 label = f"트랩 보류 ({g['FAIL_CNT']}건)" if has_trap else f"미완료/실패 ({g['FAIL_CNT']}건)"
-                subtitles_text = ", ".join(g["SUBTITLES"])
                 all_details.append({
                     "TITLE": g["TITLE"],
-                    "SUBTITLES_TEXT": subtitles_text,
+                    "SUBTITLES_TEXT": ", ".join(g["SUBTITLES"]),
                     "STATUS_LABEL": label,
                     "HAS_TRAP": has_trap,
                 })

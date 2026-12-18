@@ -174,18 +174,20 @@
                     <table class="table table-hover align-middle">
                         <thead class="table-light">
                             <tr>
-                                <th>제목</th>
+                                <th style="width: 28%;">제목</th>
+                                <th>미완료 회차</th>
                                 <th class="text-center" style="width: 240px;">상태</th>
                             </tr>
                         </thead>
                         <tbody>
-                            {% for item in normal_list %}
+                            {% for item in adult_list %}
                             <tr>
                                 <td class="fw-bold">{{ item['TITLE'] }}</td>
+                                <td class="small text-muted text-break">{{ item['SUBTITLES_TEXT'] }}</td>
                                 <td class="text-center">
                                     <span class="badge bg-danger me-1">{{ item['STATUS_LABEL'] }}</span>
                                     <form method="post" action="{{ url_for('webtoon.alim_untrap_retry') }}" class="d-inline">
-                                        <input type="hidden" name="gbun" value="normal">
+                                        <input type="hidden" name="gbun" value="adult">
                                         <input type="hidden" name="title" value="{{ item['TITLE'] }}">
                                         <input type="hidden" name="wt_day" value="{{ wt_day or 'all' }}">
                                         <input type="hidden" name="adult_page" value="{{ adult_page_info['page'] }}">
@@ -193,7 +195,7 @@
                                         <button type="submit" class="btn btn-sm btn-outline-primary py-0 px-2">재시도</button>
                                     </form>
                                     <form method="post" action="{{ url_for('webtoon.alim_ignore_title') }}" class="d-inline">
-                                        <input type="hidden" name="gbun" value="normal">
+                                        <input type="hidden" name="gbun" value="adult">
                                         <input type="hidden" name="title" value="{{ item['TITLE'] }}">
                                         <input type="hidden" name="wt_day" value="{{ wt_day or 'all' }}">
                                         <input type="hidden" name="adult_page" value="{{ adult_page_info['page'] }}">
@@ -203,7 +205,7 @@
                                 </td>
                             </tr>
                             {% else %}
-                            <tr><td colspan="2" class="py-4 text-center text-muted">실패/미완료 데이터가 없습니다.</td></tr>
+                            <tr><td colspan="3" class="py-4 text-center text-muted">실패/미완료 데이터가 없습니다.</td></tr>
                             {% endfor %}
                         </tbody>
                     </table>
