@@ -658,6 +658,24 @@ def set_config(key, value):
         con.commit()
 
 
+def normalize_proxy_url(raw_url: str | None) -> str:
+    """http/https 프록시 URL을 정규화합니다. 비어 있으면 빈 문자열을 반환합니다."""
+    u = str(raw_url or "").strip()
+    if not u:
+        return ""
+    if u.startswith("http://") or u.startswith("https://"):
+        return u
+    return f"http://{u}"
+
+
+def get_proxy_dict(raw_url: str | None = None) -> dict[str, str] | None:
+    """다운로드 클라이언트에 넘길 proxies 딕셔너리를 반환합니다."""
+    proxy = normalize_proxy_url(raw_url if raw_url is not None else get_config('proxy_url'))
+    if not proxy:
+        return None
+    return {"http": proxy, "https": proxy}
+
+
 def _parse_change_count(raw_val) -> int | None:
     """TOON_IMG_CHANGE_COUNT 값을 정수로 파싱합니다. 없으면 None을 반환합니다."""
     if raw_val is None or raw_val == "":
@@ -889,7 +907,7 @@ def process_chunk_message(msg_text: str) -> str | None:
 
 
 def tel_send_message(dummy=None):
-    """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신하고 병합된 미완료 회차를 다운로드 큐에 전달"""
+    """봇 API를 사용하여 텔레그램 채널의 압축 데이터를 수신하고 병합된 미완료 회차를 다운로드 큐에 전달 (직접 연결)"""
     _ensure_instant_worker_started()
     log_and_print("=== 텔레그램 데이터 동기화 엔진 가동 ===")
 
@@ -1346,6 +1364,11 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
     if not HAS_CURL_CFFI:
         http_client.headers.update(DEFAULT_HEADERS)
 
+    proxies = get_proxy_dict()
+    if proxies:
+        http_client.proxies.update(proxies)
+        log_and_print(f"🌐 [다운로드 프록시 적용] {proxies['http']}")
+
     try:
         today_wt_day = get_today_wt_day(sunday_is_zero=True)
         today_only = not bool(title_filter or sub_filter)
@@ -1718,6 +1741,7 @@ def index():
         return redirect(url_for('main.index'))
     bot_token = sync_bot_token_between_file_and_db()
     chat_id = get_config('chat_id')
+    proxy_url = get_config('proxy_url') or ''
     with _INSTANT_STATE_LOCK:
         cur_opts = dict(_INSTANT_OPTIONS)
     return render_template(
@@ -1727,6 +1751,7 @@ def index():
         cbz=cur_opts.get('cbz', '1'),
         bot_token=bot_token,
         chat_id=chat_id,
+        proxy_url=proxy_url,
     )
 
 
@@ -2046,6 +2071,8 @@ def run_vacuum():
 @webtoon.route("now")
 def now_down():
     gbun = request.args.get('gbun', 'all')
+    if 'proxy_url' in request.args:
+        set_config('proxy_url', normalize_proxy_url(request.args.get('proxy_url')))
     threading.Thread(
         target=down,
         args=(
@@ -2068,6 +2095,8 @@ def start_sync_route():
     cbz = request.args.get('cbz', '1')
     gbun = request.args.get('gbun', 'all')
 
+    if 'proxy_url' in request.args:
+        set_config('proxy_url', normalize_proxy_url(request.args.get('proxy_url')))
     if bot_token and bot_token.strip():
         clean_token = bot_token.strip()
         set_config('bot_token', clean_token)
