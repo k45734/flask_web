@@ -50,6 +50,15 @@ WT_DAY_LABELS: dict[int, str] = {
     6: "토",
 }
 
+IMPERSONATE_PROFILES: tuple[str, ...] = (
+    "chrome",
+    "safari",
+    "firefox",
+    "edge",
+    "chrome_android",
+    "safari_ios",
+)
+
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
 TRAP_DHASH_HEXES: set[str] = {
     "96130f0b00480000",
@@ -674,6 +683,48 @@ def get_proxy_dict(raw_url: str | None = None) -> dict[str, str] | None:
     if not proxy:
         return None
     return {"http": proxy, "https": proxy}
+
+
+def _is_ssl_abort_error(err_msg: str) -> bool:
+    """curl: (35) 및 SSL/TLS 핸드셰이크 종료 계열 에러인지 판별합니다."""
+    err_lower = str(err_msg or "").lower()
+    return (
+        "curl: (35)" in err_lower
+        or "ssl_connect" in err_lower
+        or "ssl_error_syscall" in err_lower
+        or "connection closed abruptly" in err_lower
+    )
+
+
+def _fetch_image_with_fallback(
+    http_client,
+    img_url: str,
+    base_url: str,
+    attempt: int,
+    proxies: dict | None,
+):
+    """
+    확인된 impersonate 프로필을 순환하며 이미지를 요청하고,
+    SSL/TLS 연결 종료 시 requests 폴백으로 1회 재시도합니다.
+    """
+    headers = dict(DEFAULT_HEADERS)
+    headers["Referer"] = (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
+    profile = IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]
+
+    if HAS_CURL_CFFI:
+        try:
+            return http_client.get(
+                img_url,
+                headers=headers,
+                impersonate=profile,
+                timeout=20,
+            )
+        except Exception as e:
+            if not _is_ssl_abort_error(str(e)):
+                raise
+            return requests.get(img_url, headers=headers, proxies=proxies, timeout=20)
+
+    return http_client.get(img_url, headers=headers, timeout=20)
 
 
 def _parse_change_count(raw_val) -> int | None:
@@ -1439,6 +1490,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 trap_count = 0
                 failed_count = 0
                 hit_404 = False
+                hit_ssl_abort = False
 
                 for raw_img_url, img_num in img_list:
                     img_url = resolve_image_url(raw_img_url, active_base_url)
@@ -1447,6 +1499,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     success = False
                     trap_detected = False
                     abort_episode_404 = False
+                    saw_ssl_abort = False
 
                     if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
                         is_trap, dhash_hex, min_dist = is_trap_image(img_file)
@@ -1471,15 +1524,25 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             if host in host_backoff and host_backoff[host] > 0:
                                 time.sleep(min(host_backoff[host], 5.0))
                             try:
-                                if HAS_CURL_CFFI:
-                                    r = http_client.get(
-                                        img_url,
-                                        headers=DEFAULT_HEADERS,
-                                        impersonate="chrome124",
-                                        timeout=20,
+                                r = _fetch_image_with_fallback(
+                                    http_client=http_client,
+                                    img_url=img_url,
+                                    base_url=active_base_url,
+                                    attempt=attempt,
+                                    proxies=proxies,
+                                )
+
+                                content_type = (r.headers.get("Content-Type") or "").lower() if getattr(r, "headers", None) else ""
+                                if r.status_code == 200 and "text/html" in content_type:
+                                    trap_detected = True
+                                    trap_count += 1
+                                    episode_complete_ready = False
+                                    log_and_print(
+                                        f"  🚫 [{item_gbun}] {t_title} - {formatted_sub} HTML 응답 차단 감지 "
+                                        f"({int(img_num):03d}.jpg, profile={IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]}) -> 회차 즉시 건너뜀",
+                                        "warning",
                                     )
-                                else:
-                                    r = http_client.get(img_url, timeout=20)
+                                    break
 
                                 if r.status_code == 200 and len(r.content) > 0:
                                     with open(img_file, 'wb') as f:
@@ -1523,8 +1586,13 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     time.sleep(wait_sec)
                             except Exception as e:
                                 err_msg = str(e)
-                                is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
-                                if is_reset:
+                                err_lower = err_msg.lower()
+                                is_ssl_abort = _is_ssl_abort_error(err_msg)
+                                is_reset = "reset" in err_lower or "104" in err_lower
+                                if is_ssl_abort:
+                                    saw_ssl_abort = True
+                                    host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
+                                elif is_reset:
                                     host_backoff[host] = min(host_backoff.get(host, 0.5) + 0.5, 3.0)
                                 wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                 log_and_print(
@@ -1535,6 +1603,16 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
 
                     if trap_detected or abort_episode_404:
                         episode_complete_ready = False
+                        break
+
+                    if not success and saw_ssl_abort:
+                        hit_ssl_abort = True
+                        episode_complete_ready = False
+                        log_and_print(
+                            f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} SSL/연결 끊김 {max_attempts}회 실패 ({int(img_num):03d}.jpg) "
+                            f"-> 남은 이미지 중단 및 미완료 처리",
+                            "warning",
+                        )
                         break
 
                     if not success:
@@ -1548,8 +1626,8 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     if os.path.isfile(os.path.join(f_path, f)) and os.path.getsize(os.path.join(f_path, f)) > 0
                 ]
 
-                if not episode_complete_ready or failed_count > 0 or trap_count > 0 or hit_404 or len(actual_files) < tar_c:
-                    if trap_count > 0 or hit_404:
+                if not episode_complete_ready or failed_count > 0 or trap_count > 0 or hit_404 or hit_ssl_abort or len(actual_files) < tar_c:
+                    if trap_count > 0 or hit_404 or hit_ssl_abort:
                         with get_status_db() as con_t:
                             con_t.execute(
                                 """
@@ -1566,7 +1644,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                         export_trap_skip_to_json()
                     log_and_print(
                         f"-> [{item_gbun}] {t_title} - {formatted_sub} [미완료 보류] "
-                        f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}, 404={int(hit_404)}"
+                        f"정상={len(actual_files)}/{tar_c}, 실패={failed_count}, 트랩={trap_count}, 404={int(hit_404)}, ssl={int(hit_ssl_abort)}"
                     )
                     attempted_failed.add((task_is_adult, raw_title, raw_sub))
                     continue
