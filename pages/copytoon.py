@@ -1446,6 +1446,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     host = urlparse(img_url).netloc
                     success = False
                     trap_detected = False
+                    abort_episode_404 = False
 
                     if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
                         is_trap, dhash_hex, min_dist = is_trap_image(img_file)
@@ -1466,7 +1467,6 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             success = True
                     else:
                         max_attempts = 5
-                        img_404_seen = False
                         for attempt in range(max_attempts):
                             if host in host_backoff and host_backoff[host] > 0:
                                 time.sleep(min(host_backoff[host], 5.0))
@@ -1502,15 +1502,19 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                         break
 
                                     success = True
-                                    img_404_seen = False
                                     host_backoff[host] = max(0.0, host_backoff.get(host, 0.0) - 0.25)
                                     time.sleep(0.25)
                                     break
+                                elif r.status_code == 404:
+                                    hit_404 = True
+                                    abort_episode_404 = True
+                                    log_and_print(
+                                        f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} HTTP 404 감지 ({int(img_num):03d}.jpg) "
+                                        f"-> 남은 이미지 중단 및 미완료 처리",
+                                        "warning",
+                                    )
+                                    break
                                 else:
-                                    if r.status_code == 404:
-                                        img_404_seen = True
-                                    else:
-                                        img_404_seen = False
                                     wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                     log_and_print(
                                         f"  - [{item_gbun}] {t_title} - {formatted_sub} "
@@ -1518,7 +1522,6 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     )
                                     time.sleep(wait_sec)
                             except Exception as e:
-                                img_404_seen = False
                                 err_msg = str(e)
                                 is_reset = "reset" in err_msg.lower() or "104" in err_msg or "35)" in err_msg
                                 if is_reset:
@@ -1530,10 +1533,8 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                 )
                                 time.sleep(wait_sec)
 
-                        if not success and img_404_seen:
-                            hit_404 = True
-
-                    if trap_detected:
+                    if trap_detected or abort_episode_404:
+                        episode_complete_ready = False
                         break
 
                     if not success:
@@ -1547,7 +1548,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     if os.path.isfile(os.path.join(f_path, f)) and os.path.getsize(os.path.join(f_path, f)) > 0
                 ]
 
-                if not episode_complete_ready or failed_count > 0 or trap_count > 0 or len(actual_files) < tar_c:
+                if not episode_complete_ready or failed_count > 0 or trap_count > 0 or hit_404 or len(actual_files) < tar_c:
                     if trap_count > 0 or hit_404:
                         with get_status_db() as con_t:
                             con_t.execute(
