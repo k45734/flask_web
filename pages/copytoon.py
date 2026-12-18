@@ -1966,8 +1966,10 @@ def alim_list():
                         "TITLE": title,
                         "FAIL_CNT": 0,
                         "TRAP_CNT": 0,
+                        "SUBTITLES": [],
                     }
                 grouped_map[title]["FAIL_CNT"] += 1
+                grouped_map[title]["SUBTITLES"].append(r["SUBTITLE"])
                 if is_trap:
                     grouped_map[title]["TRAP_CNT"] += 1
 
@@ -1975,8 +1977,10 @@ def alim_list():
             for g in grouped_map.values():
                 has_trap = g["TRAP_CNT"] > 0
                 label = f"트랩 보류 ({g['FAIL_CNT']}건)" if has_trap else f"미완료/실패 ({g['FAIL_CNT']}건)"
+                subtitles_text = ", ".join(g["SUBTITLES"])
                 all_details.append({
                     "TITLE": g["TITLE"],
+                    "SUBTITLES_TEXT": subtitles_text,
                     "STATUS_LABEL": label,
                     "HAS_TRAP": has_trap,
                 })
