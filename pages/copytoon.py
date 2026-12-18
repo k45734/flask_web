@@ -1,11 +1,13 @@
 ﻿#-*- coding: utf-8 -*-
-import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io, subprocess, queue
+import os, sys, sqlite3, logging, asyncio, base64, requests, json, time, re, zipfile, shutil, platform, threading, io, subprocess, queue, socket
 from xml.etree.ElementTree import Element, SubElement, tostring
 from flask import Blueprint, render_template, request, session, redirect, url_for
 from bs4 import BeautifulSoup as bs
 from datetime import datetime
 from urllib.parse import urljoin, urlparse
 from apscheduler.triggers.cron import CronTrigger
+from requests.adapters import HTTPAdapter
+from urllib3.util import connection as urllib3_cn
 import zlib
 
 try:
@@ -58,6 +60,9 @@ IMPERSONATE_PROFILES: tuple[str, ...] = (
     "chrome_android",
     "safari_ios",
 )
+
+# requests/urllib3 폴백 시 IPv6 시도 꼬임 방지를 위한 IPv4 고정
+urllib3_cn.allowed_gai_family = lambda: socket.AF_INET
 
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
 TRAP_DHASH_HEXES: set[str] = {
@@ -685,27 +690,43 @@ def get_proxy_dict(raw_url: str | None = None) -> dict[str, str] | None:
     return {"http": proxy, "https": proxy}
 
 
+def _build_fallback_requests_session(proxies: dict | None) -> requests.Session:
+    """내부 자동 재시도를 끈 requests 폴백 세션을 생성합니다."""
+    sess = requests.Session()
+    adapter = HTTPAdapter(max_retries=0)
+    sess.mount("http://", adapter)
+    sess.mount("https://", adapter)
+    if proxies:
+        sess.proxies.update(proxies)
+    return sess
+
+
 def _is_ssl_abort_error(err_msg: str) -> bool:
-    """curl: (35) 및 SSL/TLS 핸드셰이크 종료 계열 에러인지 판별합니다."""
+    """curl: (35) 및 SSL/TLS 핸드셰이크 종료/리셋 계열 에러인지 판별합니다."""
     err_lower = str(err_msg or "").lower()
     return (
         "curl: (35)" in err_lower
         or "ssl_connect" in err_lower
         or "ssl_error_syscall" in err_lower
         or "connection closed abruptly" in err_lower
+        or "connection reset by peer" in err_lower
+        or "recv failure" in err_lower
+        or "unexpected_eof_while_reading" in err_lower
+        or "ssleoferror" in err_lower
+        or "eof occurred in violation of protocol" in err_lower
     )
 
 
 def _fetch_image_with_fallback(
     http_client,
+    fallback_session: requests.Session,
     img_url: str,
     base_url: str,
     attempt: int,
-    proxies: dict | None,
 ):
     """
     확인된 impersonate 프로필을 순환하며 이미지를 요청하고,
-    SSL/TLS 연결 종료 시 requests 폴백으로 1회 재시도합니다.
+    SSL/TLS 연결 종료 시 IPv4 고정 requests 폴백 세션으로 1회 재시도합니다.
     """
     headers = dict(DEFAULT_HEADERS)
     headers["Referer"] = (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
@@ -722,9 +743,9 @@ def _fetch_image_with_fallback(
         except Exception as e:
             if not _is_ssl_abort_error(str(e)):
                 raise
-            return requests.get(img_url, headers=headers, proxies=proxies, timeout=20)
+            return fallback_session.get(img_url, headers=headers, timeout=20)
 
-    return http_client.get(img_url, headers=headers, timeout=20)
+    return fallback_session.get(img_url, headers=headers, timeout=20)
 
 
 def _parse_change_count(raw_val) -> int | None:
@@ -1411,13 +1432,10 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
         return
 
     host_backoff = {}
-    http_client = cffi_requests.Session() if HAS_CURL_CFFI else requests.Session()
-    if not HAS_CURL_CFFI:
-        http_client.headers.update(DEFAULT_HEADERS)
-
+    http_client = cffi_requests.Session() if HAS_CURL_CFFI else None
     proxies = get_proxy_dict()
+    fallback_session = _build_fallback_requests_session(proxies)
     if proxies:
-        http_client.proxies.update(proxies)
         log_and_print(f"🌐 [다운로드 프록시 적용] {proxies['http']}")
 
     try:
@@ -1526,10 +1544,10 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             try:
                                 r = _fetch_image_with_fallback(
                                     http_client=http_client,
+                                    fallback_session=fallback_session,
                                     img_url=img_url,
                                     base_url=active_base_url,
                                     attempt=attempt,
-                                    proxies=proxies,
                                 )
 
                                 content_type = (r.headers.get("Content-Type") or "").lower() if getattr(r, "headers", None) else ""
@@ -1572,7 +1590,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     hit_404 = True
                                     abort_episode_404 = True
                                     log_and_print(
-                                        f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} HTTP 404 감지 ({int(img_num):03d}.jpg) "
+                                        f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} HTTP 404 감지 ({int(img_num):03d}.jpg, ct={content_type or 'unknown'}) "
                                         f"-> 남은 이미지 중단 및 미완료 처리",
                                         "warning",
                                     )
@@ -1783,7 +1801,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
 
     finally:
         try:
-            http_client.close()
+            fallback_session.close()
+        except Exception:
+            pass
+        try:
+            if http_client is not None:
+                http_client.close()
         except Exception:
             pass
         if os.path.exists(LOCK_FILE):
