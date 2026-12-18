@@ -40,6 +40,16 @@ BOT_TOKEN_FILE = at[0] + '/data/bot_token.json'
 TRAP_SKIP_JSON_FILE = at[0] + '/data/trap_skip_list.json'
 DEFAULT_WEBTOON_BASE_URL = "https://016.toonkor.net"
 
+WT_DAY_LABELS: dict[int, str] = {
+    0: "일",
+    1: "월",
+    2: "화",
+    3: "수",
+    4: "목",
+    5: "금",
+    6: "토",
+}
+
 # 트랩 이미지 판별용 dHash(16진수 문자열 목록) 및 Hamming distance 임계값
 TRAP_DHASH_HEXES: set[str] = {
     "96130f0b00480000",
@@ -129,6 +139,21 @@ def _parse_wt_day(raw_val) -> int | None:
         return day_int if 0 <= day_int <= 6 else None
     except (ValueError, TypeError):
         return None
+
+
+def _resolve_alim_wt_day_filter(raw_wt_day: str | None) -> tuple[str, int | None, str]:
+    """
+    alim_list 요일 필터('all', 'today', '0'~'6')를 해석합니다.
+    반환: (filter_key, target_day_int_or_none, display_label)
+    """
+    key = str(raw_wt_day or "all").strip().lower()
+    if key == "today":
+        today_num = get_today_wt_day(sunday_is_zero=True)
+        return "today", today_num, f"오늘 ({WT_DAY_LABELS.get(today_num, today_num)})"
+    parsed = _parse_wt_day(key)
+    if parsed is not None:
+        return str(parsed), parsed, f"{WT_DAY_LABELS.get(parsed, parsed)}요일"
+    return "all", None, "전체"
 
 
 def _parse_is_adult(raw_val, fallback_ep_type: str | None = None) -> int:
@@ -1871,9 +1896,27 @@ def alim_list():
     if active_tab not in ('adult', 'normal'):
         active_tab = 'adult'
 
+    wt_day_key, target_wt_day, wt_day_label = _resolve_alim_wt_day_filter(request.args.get('wt_day'))
+
     try:
         def get_db_data(table_name, gbun, page):
+            is_adult_num = 1 if gbun == 'adult' else 0
             with get_list_db() as con:
+                ep_day_map: dict[tuple[str, str], int | None] = {}
+                try:
+                    ep_rows = con.execute(
+                        """
+                        SELECT TITLE, SUBTITLE, WT_DAY
+                        FROM EPISODES
+                        WHERE COALESCE(IS_ADULT, CASE WHEN LOWER(COALESCE(EP_TYPE, '')) = 'adult' THEN 1 ELSE 0 END) = ?
+                        """,
+                        (is_adult_num,),
+                    ).fetchall()
+                    for er in ep_rows:
+                        ep_day_map[(er["TITLE"], er["SUBTITLE"])] = _parse_wt_day(er["WT_DAY"])
+                except Exception as ep_err:
+                    logger.warning(f"EPISODES 요일 정보 조회 경고 ({gbun}): {ep_err}")
+
                 con.execute(f"ATTACH DATABASE '{STATUS_DB}' AS s_db")
                 try:
                     rows = con.execute(
@@ -1901,9 +1944,15 @@ def alim_list():
 
             completed_cnt = 0
             failed_cnt = 0
+            total_cnt = 0
             grouped_map = {}
 
             for r in rows:
+                row_day = ep_day_map.get((r["TITLE"], r["SUBTITLE"]))
+                if target_wt_day is not None and row_day != target_wt_day:
+                    continue
+
+                total_cnt += 1
                 is_done = int(r["IS_DONE"] or 0) == 1
                 if is_done:
                     completed_cnt += 1
@@ -1941,7 +1990,7 @@ def alim_list():
             summary = {
                 "FAILED": failed_cnt,
                 "COMPLETED": completed_cnt,
-                "TOTAL": len(rows),
+                "TOTAL": total_cnt,
             }
             page_info = {
                 "page": current_page,
@@ -1964,6 +2013,8 @@ def alim_list():
             normal_list=normal_list,
             normal_page_info=normal_page_info,
             active_tab=active_tab,
+            wt_day=wt_day_key,
+            wt_day_label=wt_day_label,
         )
     except Exception as e:
         logger.error(f"다운로드 현황판 로드 에러: {e}")
@@ -1977,6 +2028,8 @@ def alim_list():
             normal_list=[],
             normal_page_info=empty_page,
             active_tab=active_tab,
+            wt_day=wt_day_key,
+            wt_day_label=wt_day_label,
         )
 
 
@@ -1987,6 +2040,7 @@ def alim_untrap_retry():
     if gbun not in ('adult', 'normal'):
         gbun = 'adult'
     title = (request.form.get('title') or '').strip()
+    wt_day = (request.form.get('wt_day') or 'all').strip()
     if title:
         with get_status_db() as con_s:
             con_s.execute("DELETE FROM TRAP_SKIP WHERE GBUN = ? AND TITLE = ?", (gbun, title))
@@ -1996,6 +2050,7 @@ def alim_untrap_retry():
     return redirect(url_for(
         'webtoon.alim_list',
         tab=gbun,
+        wt_day=wt_day,
         adult_page=request.form.get('adult_page', 1),
         normal_page=request.form.get('normal_page', 1),
     ))
@@ -2008,6 +2063,7 @@ def alim_ignore_title():
     if gbun not in ('adult', 'normal'):
         gbun = 'adult'
     title = (request.form.get('title') or '').strip()
+    wt_day = (request.form.get('wt_day') or 'all').strip()
     table_name = 'TOON' if gbun == 'adult' else 'TOON_NORMAL'
     is_adult_val = 1 if gbun == 'adult' else 0
 
@@ -2036,6 +2092,7 @@ def alim_ignore_title():
     return redirect(url_for(
         'webtoon.alim_list',
         tab=gbun,
+        wt_day=wt_day,
         adult_page=request.form.get('adult_page', 1),
         normal_page=request.form.get('normal_page', 1),
     ))
