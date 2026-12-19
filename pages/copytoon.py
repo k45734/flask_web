@@ -4,7 +4,7 @@ from xml.etree.ElementTree import Element, SubElement, tostring
 from flask import Blueprint, render_template, request, session, redirect, url_for
 from bs4 import BeautifulSoup as bs
 from datetime import datetime
-from urllib.parse import urljoin, urlparse
+from urllib.parse import urljoin, urlparse, quote, urlsplit, urlunsplit
 from apscheduler.triggers.cron import CronTrigger
 from requests.adapters import HTTPAdapter
 from urllib3.util import connection as urllib3_cn
@@ -716,9 +716,9 @@ def _is_ssl_abort_error(err_msg: str) -> bool:
         or "eof occurred in violation of protocol" in err_lower
     )
 
-from urllib.parse import quote, urlsplit, urlunsplit
 
 def _sanitize_header_referer(referer_url: str | None, fallback_base_url: str) -> str:
+    """HTTP 헤더 직렬화 오류(latin-1)를 막기 위해 Referer를 ASCII/퍼센트 인코딩으로 정규화합니다."""
     fallback = (fallback_base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
     raw = str(referer_url or "").strip()
     if not raw.startswith("http"):
@@ -747,11 +747,6 @@ def _fetch_image_with_fallback(
     SSL/TLS 연결 종료 시 IPv4 고정 requests 폴백 세션으로 1회 재시도합니다.
     """
     headers = dict(DEFAULT_HEADERS)
-    effective_referer = (
-        referer_url.strip()
-        if referer_url and str(referer_url).strip().startswith("http")
-        else (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
-    )
     headers["Referer"] = _sanitize_header_referer(referer_url, base_url)
     profile = IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]
 
@@ -769,6 +764,7 @@ def _fetch_image_with_fallback(
             return fallback_session.get(img_url, headers=headers, timeout=20)
 
     return fallback_session.get(img_url, headers=headers, timeout=20)
+
 
 def _parse_change_count(raw_val) -> int | None:
     """TOON_IMG_CHANGE_COUNT 값을 정수로 파싱합니다. 없으면 None을 반환합니다."""
@@ -1536,10 +1532,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 if ep_referer and ep_referer not in warmed_referers:
                     warmed_referers.add(ep_referer)
                     try:
+                        warm_headers = dict(DEFAULT_HEADERS)
+                        warm_headers["Referer"] = _sanitize_header_referer(ep_referer, active_base_url)
                         if http_client is not None:
-                            http_client.get(ep_referer, headers=dict(DEFAULT_HEADERS), impersonate="chrome", timeout=20)
+                            http_client.get(ep_referer, headers=warm_headers, impersonate="chrome", timeout=20)
                         else:
-                            fallback_session.get(ep_referer, headers=dict(DEFAULT_HEADERS), timeout=20)
+                            fallback_session.get(ep_referer, headers=warm_headers, timeout=20)
                     except Exception:
                         pass
 
@@ -1557,6 +1555,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     trap_detected = False
                     abort_episode_404 = False
                     saw_ssl_abort = False
+                    saw_404 = False
 
                     if os.path.exists(img_file) and os.path.getsize(img_file) > 0:
                         is_trap, dhash_hex, min_dist = is_trap_image(img_file)
@@ -1576,7 +1575,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                         else:
                             success = True
                     else:
-                        max_attempts = 5
+                        max_attempts = 10
                         for attempt in range(max_attempts):
                             if host in host_backoff and host_backoff[host] > 0:
                                 time.sleep(min(host_backoff[host], 5.0))
@@ -1627,21 +1626,23 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     time.sleep(0.25)
                                     break
                                 elif r.status_code == 404:
-                                    hit_404 = True
-                                    abort_episode_404 = True
+                                    saw_404 = True
+                                    wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                     log_and_print(
-                                        f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} HTTP 404 감지 ({int(img_num):03d}.jpg, ct={content_type or 'unknown'}) "
-                                        f"-> 남은 이미지 중단 및 미완료 처리",
+                                        f"  - [{item_gbun}] {t_title} - {formatted_sub} "
+                                        f"[시도 {attempt + 1}/{max_attempts}] HTTP 404 ({int(img_num):03d}.jpg, ct={content_type or 'unknown'})",
                                         "warning",
                                     )
-                                    break
+                                    if attempt < max_attempts - 1:
+                                        time.sleep(wait_sec)
                                 else:
                                     wait_sec = min(1.5 * (2 ** attempt), 10.0)
                                     log_and_print(
                                         f"  - [{item_gbun}] {t_title} - {formatted_sub} "
                                         f"[시도 {attempt + 1}/{max_attempts}] 다운로드 실패 ({int(img_num):03d}.jpg): HTTP {r.status_code}"
                                     )
-                                    time.sleep(wait_sec)
+                                    if attempt < max_attempts - 1:
+                                        time.sleep(wait_sec)
                             except Exception as e:
                                 err_msg = str(e)
                                 err_lower = err_msg.lower()
@@ -1657,10 +1658,23 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     f"  - [{item_gbun}] {t_title} - {formatted_sub} "
                                     f"[시도 {attempt + 1}/{max_attempts}] 에러 발생 ({int(img_num):03d}.jpg): {e}"
                                 )
-                                time.sleep(wait_sec)
+                                if attempt < max_attempts - 1:
+                                    time.sleep(wait_sec)
 
-                    if trap_detected or abort_episode_404:
+                    if trap_detected:
                         episode_complete_ready = False
+                        break
+
+                    if not success and saw_404:
+                        hit_404 = True
+                        abort_episode_404 = True
+                        failed_count += 1
+                        episode_complete_ready = False
+                        log_and_print(
+                            f"  🛑 [{item_gbun}] {t_title} - {formatted_sub} HTTP 404 {max_attempts}회 실패 ({int(img_num):03d}.jpg) "
+                            f"-> 남은 이미지 중단 및 미완료 처리",
+                            "warning",
+                        )
                         break
 
                     if not success and saw_ssl_abort:
@@ -1678,6 +1692,9 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                         episode_complete_ready = False
                         log_and_print(f"!!! [최종 실패] 이미지 URL 확인 필요: {int(img_num):03d}.jpg")
                         log_and_print(f" [{item_gbun}] {t_title} - {formatted_sub} URL: {img_url}", "error")
+
+                    if abort_episode_404:
+                        break
 
                 actual_files = [
                     f for f in os.listdir(f_path)
@@ -1855,6 +1872,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 log_and_print("🧹 엔진 가동 안정화 종료 및 Lock 파일 해제 완료.")
             except Exception as remove_e:
                 logger.error(f"Lock 파일 제거 실패: {remove_e}")
+
 
 def _build_page_numbers(current_page: int, total_pages: int, window: int = 2) -> list[int | None]:
     """전체 페이지가 많아도 현재 페이지 주변과 양 끝만 반환합니다. (중간 생략은 None)"""
