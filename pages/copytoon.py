@@ -716,6 +716,24 @@ def _is_ssl_abort_error(err_msg: str) -> bool:
         or "eof occurred in violation of protocol" in err_lower
     )
 
+from urllib.parse import quote, urlsplit, urlunsplit
+
+def _sanitize_header_referer(referer_url: str | None, fallback_base_url: str) -> str:
+    fallback = (fallback_base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
+    raw = str(referer_url or "").strip()
+    if not raw.startswith("http"):
+        return fallback
+    try:
+        parts = urlsplit(raw)
+        safe_path = quote(parts.path, safe="/%:@!$&'()*+,;=-._~")
+        safe_query = quote(parts.query, safe="=&%:@!$&'()*+,;=-._~/?")
+        candidate = urlunsplit((parts.scheme, parts.netloc, safe_path, safe_query, ""))
+        candidate.encode("latin-1")
+        return candidate
+    except Exception:
+        return fallback
+
+
 def _fetch_image_with_fallback(
     http_client,
     fallback_session: requests.Session,
@@ -734,7 +752,7 @@ def _fetch_image_with_fallback(
         if referer_url and str(referer_url).strip().startswith("http")
         else (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
     )
-    headers["Referer"] = effective_referer
+    headers["Referer"] = _sanitize_header_referer(referer_url, base_url)
     profile = IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]
 
     if HAS_CURL_CFFI and http_client is not None:
