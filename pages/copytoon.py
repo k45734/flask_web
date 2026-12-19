@@ -672,6 +672,21 @@ def set_config(key, value):
         con.commit()
 
 
+def _parse_positive_int(raw_val, default: int, min_val: int = 1, max_val: int = 20) -> int:
+    try:
+        n = int(str(raw_val).strip())
+        return max(min_val, min(n, max_val))
+    except Exception:
+        return default
+
+
+def get_retry_configs() -> tuple[int, int]:
+    """CONFIG 테이블에서 max_attempts(기본 3), max_retries(기본 3)를 읽어옵니다."""
+    max_attempts = _parse_positive_int(get_config('max_attempts'), default=3, min_val=1, max_val=20)
+    max_retries = _parse_positive_int(get_config('max_retries'), default=3, min_val=1, max_val=10)
+    return max_attempts, max_retries
+
+
 def normalize_proxy_url(raw_url: str | None) -> str:
     """http/https 프록시 URL을 정규화합니다. 비어 있으면 빈 문자열을 반환합니다."""
     u = str(raw_url or "").strip()
@@ -1458,8 +1473,10 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
     )
     fallback_session = _build_fallback_requests_session(proxies)
     warmed_referers: set[str] = set()
+    cfg_max_attempts, cfg_max_retries = get_retry_configs()
     if proxies:
         log_and_print(f"🌐 [다운로드 프록시 적용] {proxies['http']}")
+    log_and_print(f"⚙️ [재시도 설정] max_attempts={cfg_max_attempts}, max_retries={cfg_max_retries}")
 
     try:
         today_wt_day = get_today_wt_day(sunday_is_zero=True)
@@ -1575,7 +1592,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                         else:
                             success = True
                     else:
-                        max_attempts = 10
+                        max_attempts = cfg_max_attempts
                         for attempt in range(max_attempts):
                             if host in host_backoff and host_backoff[host] > 0:
                                 time.sleep(min(host_backoff[host], 5.0))
@@ -1753,7 +1770,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                     z_name = os.path.join(parent_dir, f"{formatted_sub}{ext}")
                     temp_z_name = z_name + ".tmp"
 
-                    max_retries = 3
+                    max_retries = cfg_max_retries
                     is_valid_zip = False
 
                     for retry_attempt in range(1, max_retries + 1):
@@ -1901,6 +1918,7 @@ def index():
     bot_token = sync_bot_token_between_file_and_db()
     chat_id = get_config('chat_id')
     proxy_url = get_config('proxy_url') or ''
+    max_attempts, max_retries = get_retry_configs()
     with _INSTANT_STATE_LOCK:
         cur_opts = dict(_INSTANT_OPTIONS)
     return render_template(
@@ -1911,6 +1929,8 @@ def index():
         bot_token=bot_token,
         chat_id=chat_id,
         proxy_url=proxy_url,
+        max_attempts=max_attempts,
+        max_retries=max_retries,
     )
 
 
@@ -2232,6 +2252,10 @@ def now_down():
     gbun = request.args.get('gbun', 'all')
     if 'proxy_url' in request.args:
         set_config('proxy_url', normalize_proxy_url(request.args.get('proxy_url')))
+    if 'max_attempts' in request.args:
+        set_config('max_attempts', _parse_positive_int(request.args.get('max_attempts'), 3, 1, 20))
+    if 'max_retries' in request.args:
+        set_config('max_retries', _parse_positive_int(request.args.get('max_retries'), 3, 1, 10))
     threading.Thread(
         target=down,
         args=(
@@ -2256,6 +2280,10 @@ def start_sync_route():
 
     if 'proxy_url' in request.args:
         set_config('proxy_url', normalize_proxy_url(request.args.get('proxy_url')))
+    if 'max_attempts' in request.args:
+        set_config('max_attempts', _parse_positive_int(request.args.get('max_attempts'), 3, 1, 20))
+    if 'max_retries' in request.args:
+        set_config('max_retries', _parse_positive_int(request.args.get('max_retries'), 3, 1, 10))
     if bot_token and bot_token.strip():
         clean_token = bot_token.strip()
         set_config('bot_token', clean_token)

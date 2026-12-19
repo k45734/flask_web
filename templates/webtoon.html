@@ -66,6 +66,20 @@
                            placeholder="http://ip:port 또는 https://ip:port (비우면 미사용)">
                 </td>
             </tr>
+            <tr style="height:45px;">
+                <th bgcolor="#f8f9fa">🔁 이미지 재시도 (max_attempts)</th>
+                <td>
+                    <input type="number" name="max_attempts" min="1" max="20" value="{{ max_attempts or 3 }}"
+                           style="width:92%; padding:5px; border:1px solid #ccc; border-radius:4px; text-align:center;">
+                </td>
+            </tr>
+            <tr style="height:45px;">
+                <th bgcolor="#f8f9fa">📦 압축 검수 재시도 (max_retries)</th>
+                <td>
+                    <input type="number" name="max_retries" min="1" max="10" value="{{ max_retries or 3 }}"
+                           style="width:92%; padding:5px; border:1px solid #ccc; border-radius:4px; text-align:center;">
+                </td>
+            </tr>
 
             <tr>
                 <td colspan="2" style="padding:20px; background-color: #fafafa;">
