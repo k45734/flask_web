@@ -716,23 +716,28 @@ def _is_ssl_abort_error(err_msg: str) -> bool:
         or "eof occurred in violation of protocol" in err_lower
     )
 
-
 def _fetch_image_with_fallback(
     http_client,
     fallback_session: requests.Session,
     img_url: str,
     base_url: str,
     attempt: int,
+    referer_url: str | None = None,
 ):
     """
     확인된 impersonate 프로필을 순환하며 이미지를 요청하고,
     SSL/TLS 연결 종료 시 IPv4 고정 requests 폴백 세션으로 1회 재시도합니다.
     """
     headers = dict(DEFAULT_HEADERS)
-    headers["Referer"] = (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
+    effective_referer = (
+        referer_url.strip()
+        if referer_url and str(referer_url).strip().startswith("http")
+        else (base_url or DEFAULT_WEBTOON_BASE_URL).rstrip("/") + "/"
+    )
+    headers["Referer"] = effective_referer
     profile = IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]
 
-    if HAS_CURL_CFFI:
+    if HAS_CURL_CFFI and http_client is not None:
         try:
             return http_client.get(
                 img_url,
@@ -746,7 +751,6 @@ def _fetch_image_with_fallback(
             return fallback_session.get(img_url, headers=headers, timeout=20)
 
     return fallback_session.get(img_url, headers=headers, timeout=20)
-
 
 def _parse_change_count(raw_val) -> int | None:
     """TOON_IMG_CHANGE_COUNT 값을 정수로 파싱합니다. 없으면 None을 반환합니다."""
@@ -1432,9 +1436,14 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
         return
 
     host_backoff = {}
-    http_client = cffi_requests.Session() if HAS_CURL_CFFI else None
     proxies = get_proxy_dict()
+    http_client = (
+        cffi_requests.Session(proxies=proxies)
+        if (HAS_CURL_CFFI and proxies)
+        else (cffi_requests.Session() if HAS_CURL_CFFI else None)
+    )
     fallback_session = _build_fallback_requests_session(proxies)
+    warmed_referers: set[str] = set()
     if proxies:
         log_and_print(f"🌐 [다운로드 프록시 적용] {proxies['http']}")
 
@@ -1504,6 +1513,18 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 f_path = os.path.join(target_gbun_path, t_title_clean, formatted_sub)
                 os.makedirs(f_path, exist_ok=True)
 
+                # 회차별 세션/쿠키 워밍업 및 Referer 기준 URL 준비
+                ep_referer = resolve_image_url(series_key, active_base_url) if series_key else (active_base_url.rstrip("/") + "/")
+                if ep_referer and ep_referer not in warmed_referers:
+                    warmed_referers.add(ep_referer)
+                    try:
+                        if http_client is not None:
+                            http_client.get(ep_referer, headers=dict(DEFAULT_HEADERS), impersonate="chrome", timeout=20)
+                        else:
+                            fallback_session.get(ep_referer, headers=dict(DEFAULT_HEADERS), timeout=20)
+                    except Exception:
+                        pass
+
                 episode_complete_ready = True
                 trap_count = 0
                 failed_count = 0
@@ -1548,6 +1569,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                                     img_url=img_url,
                                     base_url=active_base_url,
                                     attempt=attempt,
+                                    referer_url=ep_referer,
                                 )
 
                                 content_type = (r.headers.get("Content-Type") or "").lower() if getattr(r, "headers", None) else ""
@@ -1815,7 +1837,6 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                 log_and_print("🧹 엔진 가동 안정화 종료 및 Lock 파일 해제 완료.")
             except Exception as remove_e:
                 logger.error(f"Lock 파일 제거 실패: {remove_e}")
-
 
 def _build_page_numbers(current_page: int, total_pages: int, window: int = 2) -> list[int | None]:
     """전체 페이지가 많아도 현재 페이지 주변과 양 끝만 반환합니다. (중간 생략은 None)"""
