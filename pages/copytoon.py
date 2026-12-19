@@ -36,6 +36,7 @@ webtoon = Blueprint('webtoon', __name__, url_prefix='/webtoon')
 at = os.path.splitdrive(os.getcwd()) if platform.system() == 'Windows' else ('', '/data')
 LIST_DB = at[0] + '/data/db/webtoon_list.db'
 STATUS_DB = at[0] + '/data/db/webtoon_status.db'
+COOKIE_FILE = os.path.join(os.path.dirname(STATUS_DB), 'webtoon_cookies.json')
 WEBTOON_PATH = at[0] + '/data/webtoon'
 SITE_CONFIG_FILE = at[0] + '/data/site_config.json'
 BOT_TOKEN_FILE = at[0] + '/data/bot_token.json'
@@ -703,6 +704,121 @@ def get_proxy_dict(raw_url: str | None = None) -> dict[str, str] | None:
     if not proxy:
         return None
     return {"http": proxy, "https": proxy}
+
+
+def load_cookies_from_file(cookie_file: str = COOKIE_FILE) -> list[dict]:
+    """/data/db/webtoon_cookies.json에서 만료되지 않은 쿠키 목록을 읽어옵니다."""
+    if not cookie_file or not os.path.exists(cookie_file):
+        return []
+    try:
+        with open(cookie_file, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        if not isinstance(data, list):
+            return []
+        now_ts = int(time.time())
+        valid = []
+        for c in data:
+            if not isinstance(c, dict):
+                continue
+            name = str(c.get("name") or "").strip()
+            value = str(c.get("value") or "")
+            domain = str(c.get("domain") or "").strip()
+            path = str(c.get("path") or "/").strip() or "/"
+            expires = c.get("expires")
+            if not name or not domain:
+                continue
+            if isinstance(expires, (int, float)) and expires > 0 and expires < now_ts:
+                continue
+            valid.append({
+                "name": name,
+                "value": value,
+                "domain": domain,
+                "path": path,
+                "expires": int(expires) if isinstance(expires, (int, float)) and expires > 0 else None,
+            })
+        return valid
+    except Exception as e:
+        logger.warning(f"쿠키 파일 로드 실패 ({cookie_file}): {e}")
+        return []
+
+
+def apply_cookies_to_sessions(http_client, fallback_session: requests.Session, cookies: list[dict]):
+    """불러온 쿠키를 curl_cffi 세션과 requests 폴백 세션에 모두 주입합니다."""
+    if not cookies:
+        return
+    for c in cookies:
+        name = c["name"]
+        value = c["value"]
+        domain = c["domain"]
+        path = c.get("path") or "/"
+        try:
+            fallback_session.cookies.set(name, value, domain=domain, path=path)
+        except Exception:
+            pass
+        if http_client is not None:
+            try:
+                http_client.cookies.set(name, value, domain=domain, path=path)
+            except Exception:
+                pass
+
+
+def _extract_cookies_from_session(sess) -> list[dict]:
+    """세션 객체(curl_cffi / requests)에서 쿠키 정보를 딕셔너리 리스트로 추출합니다."""
+    extracted = []
+    if sess is None:
+        return extracted
+    jar = getattr(sess.cookies, "jar", sess.cookies)
+    try:
+        for c in jar:
+            name = getattr(c, "name", None)
+            value = getattr(c, "value", None)
+            domain = getattr(c, "domain", None)
+            path = getattr(c, "path", "/") or "/"
+            expires = getattr(c, "expires", None)
+            if name and domain:
+                extracted.append({
+                    "name": str(name),
+                    "value": str(value or ""),
+                    "domain": str(domain),
+                    "path": str(path),
+                    "expires": int(expires) if isinstance(expires, (int, float)) and expires > 0 else None,
+                })
+    except Exception:
+        pass
+    return extracted
+
+
+def save_cookies_to_file(http_client, fallback_session: requests.Session, cookie_file: str = COOKIE_FILE):
+    """두 세션의 쿠키를 기존 파일과 병합한 뒤 /data/db/webtoon_cookies.json에 원자적으로 저장합니다."""
+    try:
+        merged: dict[tuple[str, str, str], dict] = {}
+        now_ts = int(time.time())
+
+        for source in (
+            load_cookies_from_file(cookie_file),
+            _extract_cookies_from_session(fallback_session),
+            _extract_cookies_from_session(http_client),
+        ):
+            for c in source:
+                expires = c.get("expires")
+                if isinstance(expires, (int, float)) and expires > 0 and expires < now_ts:
+                    continue
+                key = (c["domain"], c.get("path") or "/", c["name"])
+                merged[key] = c
+
+        if not merged:
+            return
+
+        parent_dir = os.path.dirname(cookie_file)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
+
+        tmp_path = cookie_file + ".tmp"
+        with open(tmp_path, "w", encoding="utf-8") as f:
+            json.dump(list(merged.values()), f, ensure_ascii=False, indent=2)
+        os.replace(tmp_path, cookie_file)
+    except Exception as e:
+        logger.warning(f"쿠키 파일 저장 실패 ({cookie_file}): {e}")
 
 
 def _build_fallback_requests_session(proxies: dict | None) -> requests.Session:
@@ -1472,6 +1588,12 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
         else (cffi_requests.Session() if HAS_CURL_CFFI else None)
     )
     fallback_session = _build_fallback_requests_session(proxies)
+
+    saved_cookies = load_cookies_from_file()
+    if saved_cookies:
+        apply_cookies_to_sessions(http_client, fallback_session, saved_cookies)
+        log_and_print(f"🍪 [쿠키 로드] {len(saved_cookies)}개 적용 ({COOKIE_FILE})")
+
     warmed_referers: set[str] = set()
     cfg_max_attempts, cfg_max_retries = get_retry_configs()
     if proxies:
@@ -1555,6 +1677,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
                             http_client.get(ep_referer, headers=warm_headers, impersonate="chrome", timeout=20)
                         else:
                             fallback_session.get(ep_referer, headers=warm_headers, timeout=20)
+                        save_cookies_to_file(http_client, fallback_session)
                     except Exception:
                         pass
 
@@ -1874,6 +1997,7 @@ def down(compress, cbz, alldown, title_filter, sub_filter, gbun="all"):
         logger.error(f"Down Error: {e}")
 
     finally:
+        save_cookies_to_file(http_client, fallback_session)
         try:
             fallback_session.close()
         except Exception:
