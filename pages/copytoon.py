@@ -873,12 +873,9 @@ def _fetch_image_with_fallback(
     attempt: int,
     referer_url: str | None = None,
 ):
-    """
-    확인된 impersonate 프로필을 순환하며 이미지를 요청하고,
-    SSL/TLS 연결 종료 시 IPv4 고정 requests 폴백 세션으로 1회 재시도합니다.
-    """
     headers = dict(DEFAULT_HEADERS)
     headers["Referer"] = _sanitize_header_referer(referer_url, base_url)
+    headers["Connection"] = "close"
     profile = IMPERSONATE_PROFILES[attempt % len(IMPERSONATE_PROFILES)]
 
     if HAS_CURL_CFFI and http_client is not None:
@@ -892,9 +889,11 @@ def _fetch_image_with_fallback(
         except Exception as e:
             if not _is_ssl_abort_error(str(e)):
                 raise
+            time.sleep(min(0.8 * (attempt + 1), 3.0))
             return fallback_session.get(img_url, headers=headers, timeout=20)
 
     return fallback_session.get(img_url, headers=headers, timeout=20)
+
 
 
 def _parse_change_count(raw_val) -> int | None:
